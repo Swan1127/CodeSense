@@ -142,17 +142,29 @@ def apply_coverage_assessment(
 
     coverage = _normalized_coverage(getattr(state, "concept_coverage", []), concepts)
     entry = coverage[current_concept]
-    if entry["attempts"] >= config.max_probes_per_concept:
+    # After all scheduled questions have been used, a learner can still
+    # correct an incomplete explanation. Preserve every original probe and
+    # its dimension. Only a new, accepted explanation can change the score.
+    revision = (
+        entry["attempts"] >= config.max_probes_per_concept
+        and entry["status"] != "covered"
+        and current_assessment == "covered"
+        and event_token not in entry["attempt_event_ids"]
+        and _next_probe(coverage, concepts, config) == (None, None)
+        and not _meets_review_requirements(state, list(coverage.values()), config)
+    )
+    if not revision and entry["attempts"] >= config.max_probes_per_concept:
         raise ValueError("max probes reached for concept")
-    if current_dimension in entry["used_dimensions"]:
+    if not revision and current_dimension in entry["used_dimensions"]:
         raise ValueError("dimension already used for concept")
     if current_assessment in {"covered", "partial"} and not _is_concrete_explanation(evidence_text):
         raise ValueError("concrete evidence is required for covered or partial assessments")
 
     updated = dict(entry)
-    updated["attempts"] = entry["attempts"] + 1
-    updated["used_dimensions"] = [*entry["used_dimensions"], current_dimension]
-    updated["attempt_event_ids"] = [*entry["attempt_event_ids"], event_token]
+    if not revision:
+        updated["attempts"] = entry["attempts"] + 1
+        updated["used_dimensions"] = [*entry["used_dimensions"], current_dimension]
+        updated["attempt_event_ids"] = [*entry["attempt_event_ids"], event_token]
     updated["last_evidence_event_id"] = event_token
 
     if current_assessment == "covered":
@@ -176,7 +188,7 @@ def apply_coverage_assessment(
         for item in ordered_coverage
         if item["status"] != "covered"
     ]
-    ready_for_code = pending_probe is None and coverage_score >= config.min_coverage
+    ready_for_code = pending_probe is None and _meets_review_requirements(state, ordered_coverage, config)
 
     return CoverageDecision(
         concept_status=updated["status"],
@@ -277,17 +289,21 @@ def _is_concrete_explanation(text: str) -> bool:
     return False
 
 
+def _concept_anchors(concept: str):
+    return [
+        aliases
+        for _, aliases in _COVERAGE_ANCHOR_GROUPS
+        if any(_contains_coverage_anchor(concept, alias) for alias in aliases)
+    ]
+
+
 def _evidence_covers_concept(concept: str, evidence: str) -> bool:
     if not _is_concrete_explanation(evidence):
         return False
     if any(marker in evidence for marker in _COVERAGE_UNCERTAINTY_MARKERS):
         return False
 
-    required_groups = [
-        aliases
-        for _, aliases in _COVERAGE_ANCHOR_GROUPS
-        if any(_contains_coverage_anchor(concept, alias) for alias in aliases)
-    ]
+    required_groups = _concept_anchors(concept)
     if len(required_groups) < 2:
         return False
     return all(
@@ -539,6 +555,30 @@ def _next_probe(
             if dimension not in used_dimensions:
                 return concept, dimension
     return None, None
+
+
+def _meets_review_requirements(state, entries, config):
+    # The fix tool also requires evidence. Partial credit alone cannot
+    # open a review that will reject every fix, even with a low threshold.
+    has_evidence = bool(getattr(state, "learning_evidence", [])) or any(
+        item["status"] == "covered" for item in entries
+    )
+    return has_evidence and _coverage_score(entries) >= config.min_coverage
+
+
+def revision_target(state, concepts, config):
+    """Reuse an exhausted target for corrections without issuing another probe."""
+    if state.phase != "student_dialogue" or state.ready_for_code or state.status == "complete":
+        return None
+    coverage = _normalized_coverage(state.concept_coverage, concepts)
+    if _next_probe(coverage, concepts, config) != (None, None):
+        return None
+    if _meets_review_requirements(state, list(coverage.values()), config):
+        return None
+    for entry in coverage.values():
+        if entry["status"] != "covered" and entry["used_dimensions"]:
+            return {"concept": entry["concept"], "dimension": entry["used_dimensions"][-1]}
+    return None
 
 
 def _coverage_score(entries: List[Dict[str, Any]]) -> float:

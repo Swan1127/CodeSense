@@ -93,6 +93,23 @@ def _begin_sqlite_write():
         connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
+def lock_thinking_session(session_id):
+    """Read the latest stage under a write lock, after any slow AI work."""
+    _begin_sqlite_write()
+    return ThinkingSession.query.filter_by(id=session_id).populate_existing().with_for_update().one()
+
+
+def end_guided_intervals(attempt_id, now):
+    if attempt_id is None:
+        return
+    close_expired_intervals(attempt_id, now=now)
+    for interval in LearningStageInterval.query.filter_by(
+        attempt_id=attempt_id, ended_at=None,
+    ).filter(LearningStageInterval.stage.in_(GUIDED_STAGES.values())).with_for_update():
+        interval.ended_at = now
+        interval.end_reason = "stage_changed"
+
+
 def _case_snapshot(case):
     result = {
         key: case.get(key) for key in ("id", "input_data", "expected_output", "is_public", "order_index")
@@ -311,6 +328,10 @@ def record_interval(attempt, stage, event, interval_key, *, end_reason=None, now
     lookup = LearningStageInterval.query.filter_by(attempt_id=attempt.id, interval_key=interval_key)
     interval = lookup.with_for_update().first()
     if interval is None and event != "end":
+        if stage in GUIDED_STAGES.values() and ThinkingSession.query.filter_by(
+            attempt_id=attempt.id, status="completed",
+        ).first():
+            return False
         interval, _ = _insert_or_find(LearningStageInterval(
             attempt_id=attempt.id, stage=stage, interval_key=interval_key, started_at=now, last_activity_at=now,
         ), lookup)

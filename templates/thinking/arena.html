@@ -255,6 +255,9 @@
                         <div class="forum-feed" id="forum-feed" role="log" aria-live="polite" aria-relevant="additions text">
                             <!-- Public forum timeline -->
                         </div>
+                        <button type="button" id="retry-code-generation" class="arena-btn arena-btn-outline" hidden>
+                            重新生成修复练习
+                        </button>
                         <div class="chat-input-area forum-input-area">
                             <input class="chat-input" id="forum-input" type="text"
                                    placeholder="输入你要公开发送的消息..."
@@ -414,6 +417,10 @@
         const tabRightBtn = document.getElementById('mobile-tab-right-btn');
 
         const stageObserver = new MutationObserver(() => {
+            if (document.getElementById('stage-4')?.classList.contains('active')) {
+                resetMobileTabs();
+                return;
+            }
             const stage2 = document.getElementById('stage-2');
             const stage3 = document.getElementById('stage-3');
             const companionPanel = document.getElementById('ai-companion-panel');
@@ -478,7 +485,7 @@
         });
         
         // Observe only main stage sections to prevent infinite observer loop
-        ['stage-1', 'stage-2', 'stage-3'].forEach(id => {
+        ['stage-1', 'stage-2', 'stage-3', 'stage-4'].forEach(id => {
             const el = document.getElementById(id);
             if (el) stageObserver.observe(el, { attributes: true, attributeFilter: ['class'] });
         });

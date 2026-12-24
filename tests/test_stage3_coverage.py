@@ -445,3 +445,19 @@ def test_coverage_score_uses_deterministic_equal_weights_and_stays_bounded():
     assert first.coverage_score == pytest.approx(1 / 3)
     assert second.coverage_score == pytest.approx(0.5)
     assert 0.0 <= second.coverage_score <= 1.0
+
+
+def test_partial_credit_without_evidence_keeps_revision_open_even_at_low_threshold():
+    config = CoverageConfig(min_coverage=0.5, max_probes_per_concept=1)
+    state = FeynmanState(session_id=12)
+    first = apply_coverage_assessment(
+        state, ["循环边界"], config=config, concept="循环边界", dimension="core",
+        assessment="partial", evidence="因为要统计数量，所以使用变量保存当前的统计值。", event_id="partial",
+    )
+    assert first.coverage_score == 0.5 and not first.ready_for_code
+    corrected = apply_coverage_assessment(
+        merged_state(state, first.state_patch), ["循环边界"], config=config, concept="循环边界",
+        dimension="core", assessment="covered", evidence="循环边界是 n，所以 i < n 时继续，避免数组越界。",
+        event_id="correction",
+    )
+    assert corrected.ready_for_code and corrected.attempts == 1

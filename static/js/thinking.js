@@ -73,6 +73,8 @@
 
     function applySessionLifecycle(lifecycle) {
         if (!lifecycle || typeof lifecycle !== 'object') return;
+        if (String(lifecycle.id) !== String(state.sessionId)) return;
+        if (state.currentStage === 4 && lifecycle.status !== 'completed') return;
         state.lifecycle = lifecycle;
 
         const status = String(lifecycle.status || 'unknown');
@@ -83,6 +85,8 @@
         const progressEl = document.getElementById('session-lifecycle-progress');
         const feedbackEl = document.getElementById('session-status-feedback');
         if (container) container.dataset.sessionStatus = status;
+        const strip = document.getElementById('session-lifecycle');
+        if (strip) strip.dataset.sessionStatus = status;
         if (statusEl) statusEl.textContent = lifecycleStatusLabels[status] || status;
         if (metaEl) {
             const activity = lifecycle.last_activity_at
@@ -101,7 +105,7 @@
     }
 
     function refreshSessionLifecycle(options = {}) {
-        if (!state.sessionId) return Promise.resolve(null);
+        if (!state.sessionId) return startSession();
         if (lifecycleSyncPromise) return lifecycleSyncPromise;
 
         lifecycleSyncPromise = fetchJSON(`/thinking/api/session/${state.sessionId}/status`, {
@@ -109,6 +113,11 @@
         }).then(data => {
             const lifecycle = data && (data.session || data.session_lifecycle);
             applySessionLifecycle(lifecycle);
+            if (state.lifecycle?.status === 'completed') {
+                showCompletedSession();
+            } else if (state.lifecycle?.current_stage > state.currentStage) {
+                startSession();
+            }
             if (options.announce) showNotification('状态已同步', 'info');
             return lifecycle;
         }).catch(error => {
@@ -201,12 +210,13 @@
 
     function startSession() {
         setLoading(true);
-        fetchJSON('/thinking/api/start_session', {
+        return fetchJSON('/thinking/api/start_session', {
             method: 'POST',
-            body: JSON.stringify({ assignment_id: state.assignmentId })
+            body: JSON.stringify({ assignment_id: state.assignmentId, attempt_id: state.attemptId })
         }).then(data => {
             if (data.success) {
                 state.sessionId = data.session_id;
+                state.attemptId = data.attempt_id;
                 state.currentStage = data.current_stage;
                 learningCapture?.bindAttempt(data.attempt_id);
                 const restart = document.getElementById('restart-learning-attempt');
@@ -245,8 +255,7 @@
                 }
 
                 if (data.session_lifecycle?.status === 'completed') {
-                    initStage(4);
-                    if (state.timerInterval) clearInterval(state.timerInterval);
+                    showCompletedSession();
                 } else {
                     initStage(state.currentStage);
                 }
@@ -254,7 +263,7 @@
                 showError(data.error || '创建会话失败');
             }
         }).catch(err => {
-            showError('连接服务器失败: ' + err.message);
+            showError('连接服务器失败，请点击同步状态重试。' + err.message);
         }).finally(() => setLoading(false));
     }
 
@@ -629,6 +638,7 @@
     }
 
     function submitDescription() {
+        if (state.isLoading || state.currentStage !== 1) return;
         const textareas = document.querySelectorAll('.qa-answer-textarea');
         const questions = (state.preset && state.preset.guided_questions && state.preset.guided_questions.length > 0)
             ? state.preset.guided_questions
@@ -708,14 +718,14 @@
                     // 后端此刻已把会话推进到阶段二。同步一次生命周期，
                     // 让“服务器观察时间/下一步”在切换时刷新，而不是停在
                     // 会话创建时的快照（0分0秒、下一步指向阶段一）。
+                    initStage(2);
                     refreshSessionLifecycle({ announce: false }).catch(() => {});
-                    setTimeout(() => initStage(2), 1500);
                 } else {
                     // Proactively post AI Companion guidance
                     appendCompanionMessage(`我看到你的思路描述评判为 ${data.score}%，还差一点就达到通过标准啦！\n导师点评说："${data.feedback}"\n\n别灰心，你可以根据点评修改你的各个回答，然后重新提交。如果你修改有困难，可以随时在下方提问或者点击【请求提示】！`, 'ai');
                 }
             }
-        }).catch(err => showError(err.message))
+        }).catch(recoverStageRequest)
           .finally(() => {
             setLoading(false);
             if (submitBtn) {
@@ -994,6 +1004,7 @@
     }
 
     function verifyQuiz() {
+        if (state.isLoading || state.currentStage !== 2) return;
         const quizSteps = state.preset.quiz_steps || [];
         const answers = state.quizAnswers || {};
 
@@ -1045,10 +1056,8 @@
                 if (data.passed) {
                     showNotification('\ud83c\udf89 \u606d\u559c\uff01\u6240\u6709\u7b54\u6848\u6b63\u786e\uff0c\u4ee3\u7801\u6784\u5efa\u6210\u529f\uff01', 'success');
                     appendCompanionMessage('\u592a\u68d2\u4e86\uff01\u4f60\u7684\u6240\u6709\u7b54\u6848\u90fd\u5b8c\u5168\u6b63\u786e\uff01\u7a0b\u5e8f\u5df2\u7ecf\u6210\u529f\u6784\u5efa\uff01\ud83d\udc4d\n\n\u73b0\u5728\u7cfb\u7edf\u4f1a\u4e3a\u4f60\u4fdd\u5b58\u8fdb\u5ea6\u5e76\u8fdb\u5165\u4e0b\u4e00\u9636\u6bb5\u3002', 'ai');
-                    state.currentStage = 3;
-                    setTimeout(() => {
-                        location.reload();
-                    }, 2000);
+                    // Load the persisted opening question and the same attempt.
+                    return startSession();
                 } else {
                     showNotification(`\u6709 ${wrongSteps.length} \u9053\u6b65\u9aa4\u7684\u7b54\u6848\u4e0d\u6b63\u786e\uff0c\u8bf7\u6839\u636e\u63d0\u793a\u8fdb\u884c\u8c03\u657e`, 'warning');
                     appendCompanionMessage(`\u63d0\u793a\uff1a\u6709 ${wrongSteps.length} \u9053\u9898\u7684\u7b54\u6848\u8fd8\u4e0d\u5b8c\u5168\u6b63\u786e\u3002\u6211\u5728\u9519\u9898\u65c1\u6807\u6ce8\u4e86\u5177\u4f53\u7684\u4fee\u6539\u5efa\u8bae\uff0c\u8f66\u5bf9\u7167\u4fee\u6539\u3002\u5982\u679c\u8fd8\u6709\u7591\u95ee\uff0c\u53ef\u4ee5\u968f\u65f6\u95ee\u6211\u54e6\uff01`, 'ai');
@@ -1056,7 +1065,7 @@
             } else {
                 showNotification(data.feedback || '\u9a8c\u8bc1\u672a\u901a\u8fc7', 'warning');
             }
-        }).catch(err => showError(err.message))
+        }).catch(recoverStageRequest)
           .finally(() => setLoading(false));
     }
 
@@ -1324,6 +1333,7 @@
         state.pendingForumRequestId = null;
         bindForumControls();
         bindForumStickyHead();
+        document.getElementById('retry-code-generation').onclick = triggerCodeWritingPhase;
         renderForumUserGoal();
         renderForumFeed();
         restoreForumReplyContext();
@@ -1359,7 +1369,8 @@
         const message = options.message ? String(options.message).trim() : (input ? input.value.trim() : '');
         const targetRole = normalizeForumTargetRole(options.targetRole || state.forumTargetRole);
         const replyToEventId = getPersistedForumReplyEventId();
-        if (!message || state.isLoading || state.pendingForumRequestId) return;
+        if (!message || state.isLoading || state.pendingForumRequestId || state.currentStage !== 3
+                || state.feynmanPhase === 'code_generation') return;
 
         const requestId = newAgentRequestId('forum');
         const requestPayload = {
@@ -1400,6 +1411,8 @@
             body: JSON.stringify(requestPayload)
         }).then(data => {
             hideTypingIndicator('forum');
+            applySessionLifecycle(data.session_lifecycle);
+            if (state.lifecycle?.status === 'completed') return showCompletedSession(true);
             applyForumTurnPayload(data, {
                 requestId,
                 targetRole,
@@ -1413,7 +1426,13 @@
         }).catch(err => {
             hideTypingIndicator('forum');
             removeForumEventsByRequestId(requestId);
+            if (input && !input.value) input.value = message;
             showError(err.message);
+            return reconcileForumHistory(requestId).then(history => {
+                if (input && input.value === message && history.some(event => event.request_id === requestId)) {
+                    input.value = '';
+                }
+            }).catch(() => {});
         }).finally(() => {
             state.pendingForumRequestId = null;
             updateForumComposerState();
@@ -1431,8 +1450,9 @@
     }
 
     function triggerCodeWritingPhase() {
-        if (state.feynmanPhase === 'code_generation') return;
+        if (state.feynmanPhase !== 'chat' || state.currentStage !== 3) return;
         state.feynmanPhase = 'code_generation';
+        updateForumComposerState();
 
         showTypingIndicator('forum');
 
@@ -1445,7 +1465,8 @@
         }).then(data => {
             hideTypingIndicator('forum');
             applyForumUserGoal(data && data.user_goal);
-            if (data.success) {
+            if (state.currentStage !== 3) return;
+            if (data.success && data.buggy_code?.trim()) {
                 state.feynmanPhase = 'code_review';
                 state.buggyCode = data.buggy_code;
                 appendForumEvent({
@@ -1463,24 +1484,20 @@
                 // Show code review panel
                 showCodeReviewPanel(data.buggy_code);
             } else {
-                // A transient generator/provider error must not strand the
-                // page in code_review. The server gate remains authoritative,
-                // so the next turn can safely retry this idempotent step.
-                state.feynmanPhase = 'chat';
-                updateForumComposerState();
-                showError((data && data.error) || '代码练习生成失败，请稍后重试。');
+                throw new Error('代码练习生成失败，请稍后重试。');
             }
         }).catch(err => {
             hideTypingIndicator('forum');
+            if (state.currentStage !== 3) return;
             state.feynmanPhase = 'chat';
-            updateForumComposerState();
             showError(err.message);
-        });
+            return reconcileForumHistory(null).catch(() => {});
+        }).finally(updateForumComposerState);
     }
 
     function showCodeReviewPanel(buggyCode) {
         const panel = document.getElementById('code-review-section');
-        if (!panel) return;
+        if (!panel || state.currentStage !== 3) return;
 
         panel.innerHTML = `
             <div class="code-review-panel">
@@ -1492,6 +1509,7 @@
                     <textarea class="code-fix-input" id="code-fix-input"
                               style="font-family: var(--arena-mono); font-size: 13px;"
                               placeholder="你可以修改代码，或者用文字描述哪里有问题、应该怎么改..."></textarea>
+                    <div id="fix-feedback" role="status" aria-live="polite"></div>
                     <div style="margin-top: 12px; display: flex; gap: 10px;">
                         <button class="arena-btn arena-btn-primary" onclick="window.ThinkingArena.submitCodeFix()">
                             <i class="bi bi-check2-circle"></i> 提交修复
@@ -1506,6 +1524,15 @@
         const fixInput = document.getElementById('code-fix-input');
         if (fixInput) {
             fixInput.value = buggyCode;
+            try {
+                const draft = JSON.parse(sessionStorage.getItem(fixDraftKey()));
+                if (draft?.original === buggyCode && typeof draft.text === 'string') fixInput.value = draft.text;
+            } catch (_) { /* Storage may be disabled. */ }
+            fixInput.addEventListener('input', () => {
+                try {
+                    sessionStorage.setItem(fixDraftKey(), JSON.stringify({ original: buggyCode, text: fixInput.value }));
+                } catch (_) { /* The live input still works. */ }
+            });
             
             // Auto-adjust height to display the code completely without vertical scrollbar
             const adjustHeight = () => {
@@ -1519,70 +1546,82 @@
             // Bind input listener to adjust height dynamically as they edit
             fixInput.addEventListener('input', adjustHeight);
         }
+        panel.scrollIntoView({ block: 'nearest' });
     }
 
-    function submitCodeFix() {
-        const fixInput = document.getElementById('code-fix-input');
-        const fixedCode = fixInput ? fixInput.value.trim() : '';
+    function fixDraftKey() {
+        return `${forumComposerStorageKey()}:${state.lifecycle?.student_id}:fix`;
+    }
 
+    async function submitCodeFix() {
+        if (state.isLoading || state.pendingForumRequestId || state.currentStage !== 3
+                || state.feynmanPhase !== 'code_review') return;
+        const input = document.getElementById('code-fix-input');
+        const feedback = document.getElementById('fix-feedback');
+        const fixedCode = input?.value.trim();
         if (!fixedCode) {
-            showNotification('请修改代码或描述问题所在', 'warning');
+            feedback.textContent = '请修改代码或描述问题所在';
             return;
         }
-
         setLoading(true);
-        fetchAIStream('/thinking/api/stage3/fix_code', {
-            method: 'POST',
-            body: JSON.stringify({
-                session_id: state.sessionId,
-                fixed_code: fixedCode,
-                request_id: newAgentRequestId('fix')
-            })
-        }).then(data => {
-            applyForumUserGoal(data && data.user_goal);
-            if (data.success) {
-                if (data.correct) {
-                    state.feynmanPhase = 'completed';
-                    appendForumEvent({
-                        event_id: `local-fix-ok-${newAgentRequestId('fix-result')}`,
-                        event_type: 'agent_message',
-                        role: 'student_agent',
-                        source_role: 'student_agent',
-                        target_role: 'user',
-                        message_kind: 'agent_message',
-                        visibility: 'public',
-                        content: '哦！原来是这样！谢谢你帮我找出来了，我以后会注意的！🎉',
-                    });
-                    setTimeout(() => showCelebration(), 1000);
-                    completeSession();
-                } else {
-                    showNotification(data.feedback || '修复不太对，再看看？', 'warning');
-                    appendForumEvent({
-                        event_id: `local-fix-retry-${newAgentRequestId('fix-result')}`,
-                        event_type: 'agent_message',
-                        role: 'student_agent',
-                        source_role: 'student_agent',
-                        target_role: 'user',
-                        message_kind: 'agent_message',
-                        visibility: 'public',
-                        content: '嗯...我觉得好像还是不太对。你再帮我看看？' + (data.feedback ? '\n（' + data.feedback + '）' : ''),
-                    });
-                }
+        input.readOnly = true;
+        feedback.textContent = '正在验证修复…';
+        try {
+            const data = await fetchAIStream('/thinking/api/stage3/fix_code', {
+                method: 'POST',
+                body: JSON.stringify({
+                    session_id: state.sessionId,
+                    fixed_code: fixedCode,
+                    request_id: newAgentRequestId('fix'),
+                    total_time_seconds: Math.floor((Date.now() - state.startTime) / 1000),
+                }),
+            });
+            applyForumUserGoal(data.user_goal);
+            applySessionLifecycle(data.session_lifecycle);
+            if (!data.success || typeof data.correct !== 'boolean') {
+                throw new Error(data.error_code === 'FIX_NOT_READY'
+                    ? '尚未满足修复条件，请先完成讲解并同步状态。'
+                    : '修复评估暂时不可用，内容已保留，请稍后重新提交。');
             }
-        }).catch(err => showError(err.message))
-          .finally(() => setLoading(false));
+            if (!data.correct) {
+                feedback.textContent = data.feedback || '修复尚未通过，请再检查代码。';
+                return;
+            }
+            if (!showCompletedSession(true)) throw new Error('尚未确认学习结果，请同步状态。');
+        } catch (error) {
+            // A missing final SSE event does not imply that the write failed.
+            await refreshSessionLifecycle().catch(() => {});
+            if (state.currentStage !== 4) {
+                feedback.textContent = error.message + ' 可同步状态或重试。';
+            }
+        } finally {
+            input.readOnly = false;
+            setLoading(false);
+        }
     }
 
-    function completeSession() {
+    function showCompletedSession(celebrate = false) {
+        if (state.lifecycle?.status !== 'completed') return false;
+        if (state.currentStage === 4) return true;
+        state.feynmanPhase = 'completed';
+        clearInterval(state.timerInterval);
+        state.elapsedSeconds = Number(state.lifecycle.elapsed_seconds) || 0;
+        displayTimer(state.elapsedSeconds);
+        initStage(4);
         learningCapture?.stop('stage_changed');
-        const elapsed = Math.floor((Date.now() - state.startTime) / 1000);
-        fetchJSON('/thinking/api/complete_session', {
-            method: 'POST',
-            body: JSON.stringify({
-                session_id: state.sessionId,
-                total_time_seconds: elapsed
-            })
-        });
+        const panel = document.getElementById('code-review-section');
+        panel.style.display = 'none';
+        panel.replaceChildren();
+        clearPersistedForumComposerState();
+        try { sessionStorage.removeItem(fixDraftKey()); } catch (_) {}
+        document.getElementById('stage-4')?.scrollIntoView({ block: 'nearest' });
+        if (celebrate) showCelebration();
+        return true;
+    }
+
+    function recoverStageRequest(error) {
+        showError(error.message);
+        return refreshSessionLifecycle().catch(() => {});
     }
 
     // ============================================================
@@ -1650,7 +1689,7 @@
         const localHistory = state.forumHistory.slice();
         return fetchJSON('/thinking/api/start_session', {
             method: 'POST',
-            body: JSON.stringify({ assignment_id: state.assignmentId })
+            body: JSON.stringify({ assignment_id: state.assignmentId, attempt_id: state.attemptId })
         }).then(data => {
             if (
                 !data ||
@@ -1671,7 +1710,12 @@
                 localRequestId
             );
             applyRestoredForumState(data.forum_state || null, data.user_goal || null);
+            applySessionLifecycle(data.session_lifecycle);
+            if (showCompletedSession()) return persistedHistory;
             state.buggyCodeInfo = data.buggy_code_info || state.buggyCodeInfo;
+            if (state.feynmanPhase === 'chat' && data.buggy_code_info?.buggy_code) {
+                handleForumAdvancement(data.buggy_code_info);
+            }
             renderForumFeed();
             restoreForumReplyContext();
             return persistedHistory;
@@ -1844,6 +1888,9 @@
     function applyForumTurnPayload(rawPayload, context) {
         const payload = normalizeForumTurnPayload(rawPayload);
         if (!payload || !payload.primary) return;
+        if (payload.primary.success === false) {
+            showError(forumFallbackText(payload.primary));
+        }
         if (payload.forum_state && typeof payload.forum_state === 'object') {
             state.forumCoverageSummary = sanitizeCoverageSummary(payload.forum_state.coverage_summary);
             if (
@@ -1878,7 +1925,7 @@
             parent_request_id: parentRequestId,
         });
 
-        handleForumAdvancement(payload.primary);
+        handleForumAdvancement({ ...payload.primary, user_goal: payload.user_goal || payload.primary.user_goal });
         if (primaryEvent && primaryEvent.message_kind === 'student_probe') {
             setForumTarget('student_agent');
         }
@@ -1994,6 +2041,10 @@
     function forumFallbackText(payload) {
         if (!payload || payload.success !== false) return '';
         const messages = {
+            ASSESSMENT_UNAVAILABLE: '当前无法可靠评估这个知识点，解释已保存，模型恢复后请重新提交。',
+            INVALID_TEACHING_ASSESSMENT: '请针对当前未掌握的知识点，补充具体例子和原因后再提交。',
+            FIX_SUBMISSION_REQUIRED: '请在代码修复区提交自己的修复。',
+            CODE_REVIEW_NOT_READY: '尚未达到修复练习的要求，请继续讲解当前知识点。',
             SESSION_LOCK_UNAVAILABLE: '当前会话正在处理中，请稍后再试。',
             STAGE3_NOT_ACTIVE: '当前会话还没有进入阶段 3，请刷新页面后再试。',
             STAGE3_UNAVAILABLE: '阶段 3 学习数据尚未准备好，请稍后再试。',
@@ -2469,7 +2520,13 @@
     function updateForumComposerState() {
         const input = document.getElementById('forum-input');
         const sendBtn = document.getElementById('forum-send');
-        const pending = Boolean(state.pendingForumRequestId);
+        const pending = Boolean(state.pendingForumRequestId || state.isLoading
+            || state.feynmanPhase === 'code_generation' || state.currentStage === 4);
+        const retry = document.getElementById('retry-code-generation');
+        if (retry) retry.hidden = pending || state.feynmanPhase !== 'chat'
+            || state.forumUserGoal?.status !== 'ready_for_code';
+        const fixButton = document.querySelector('#code-review-section button');
+        if (fixButton) fixButton.disabled = pending;
         const hasText = Boolean(input && input.value.trim());
         if (input) {
             input.disabled = pending;
@@ -2804,8 +2861,7 @@
                 const arena = document.getElementById('arena-container');
                 const isDemo = arena && arena.dataset.demoExperience === '1';
                 if (stage === 4 && isDemo) {
-                    state.currentStage = 3;
-                    showCelebration();
+                    return refreshSessionLifecycle().then(() => showCelebration());
                 } else {
                     setTimeout(() => location.reload(), 1000);
                 }
@@ -2853,7 +2909,8 @@
     }
 
     function showCelebration() {
-        const elapsed = Math.floor((Date.now() - state.startTime) / 1000);
+        if (state.currentStage !== 4 || document.querySelector('.celebration-overlay')) return;
+        const elapsed = state.elapsedSeconds;
         const minutes = Math.floor(elapsed / 60);
         const seconds = elapsed % 60;
 
@@ -2877,9 +2934,10 @@
 
     function setLoading(isLoading) {
         state.isLoading = isLoading;
-        document.querySelectorAll('.arena-btn-primary, .arena-btn-send').forEach(btn => {
+        document.querySelectorAll('button.arena-btn-primary, .arena-btn-send, #stage-2 .arena-btn-success').forEach(btn => {
             btn.disabled = isLoading;
         });
+        if (state.currentStage >= 3) updateForumComposerState();
     }
 
     // ============================================================
@@ -2890,52 +2948,63 @@
             state.startTime = Date.now();
         }
         state.timerInterval = setInterval(() => {
-            const elapsed = Math.floor((Date.now() - state.startTime) / 1000);
-            const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
-            const s = String(elapsed % 60).padStart(2, '0');
-            const el = document.getElementById('arena-timer');
-            if (el) el.textContent = `${m}:${s}`;
+            displayTimer(Math.floor((Date.now() - state.startTime) / 1000));
         }, 1000);
+    }
+
+    function displayTimer(elapsed) {
+        const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+        const s = String(elapsed % 60).padStart(2, '0');
+        const el = document.getElementById('arena-timer');
+        if (el) el.textContent = `${m}:${s}`;
     }
 
     // ============================================================
     // Utilities
     // ============================================================
-    function fetchJSON(url, options = {}) {
-        return fetch(url, {
-            ...options,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(options.headers || {})
-            }
-        }).then(res => {
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.json();
+    async function timedRequest(timeout, operation) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+            return await operation(controller.signal);
+        } catch (error) {
+            if (controller.signal.aborted) throw new Error('请求超时，请同步状态后重试。');
+            throw error;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    function fetchJSON(url, options = {}, timeout = 15000) {
+        return timedRequest(timeout, async signal => {
+            const res = await fetch(url, {
+                ...options, signal,
+                headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+            return data;
         });
-        renderForumProbeAction();
     }
 
     function fetchAIStream(url, options = {}, handlers = {}) {
-        if (typeof window.consumeSSE !== 'function') {
-            return fetchJSON(url, options);
-        }
-        let streamError = null;
-        const streamOptions = {
-            ...options,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(options.headers || {})
-            }
-        };
-        return window.consumeSSE(url, streamOptions, {
-            ...handlers,
-            onError: event => {
-                streamError = new Error(event.message || event.error || '流式请求失败');
-                if (handlers.onError) handlers.onError(event);
-            }
-        }).then(data => {
+        const timeout = 120000;
+        if (typeof window.consumeSSE !== 'function') return fetchJSON(url, options, timeout);
+        return timedRequest(timeout, async signal => {
+            let streamError;
+            const data = await window.consumeSSE(url, {
+                ...options, signal,
+                headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+            }, {
+                ...handlers,
+                onError: event => {
+                    streamError = new Error(event.message || event.error || '流式请求失败');
+                    if (handlers.onError) handlers.onError(event);
+                },
+            });
             if (streamError) throw streamError;
-            return data || {};
+            if (!data) throw new Error('连接中断，未收到处理结果。');
+            return data;
         });
     }
 

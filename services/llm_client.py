@@ -4,6 +4,8 @@
 还负责有限重试、并发上限、熔断冷却、缓存以及 provider 故障切换。
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -20,6 +22,26 @@ from services.api_keys import api_keys
 
 
 logger = logging.getLogger(__name__)
+
+
+_chat_deadline = ContextVar("chat_deadline", default=None)
+
+
+@contextmanager
+def chat_time_budget(seconds):
+    """Share one deadline across synchronous model calls and provider retries."""
+    deadline = time.monotonic() + seconds
+    parent = _chat_deadline.get()
+    token = _chat_deadline.set(min(parent, deadline) if parent is not None else deadline)
+    try:
+        yield
+    finally:
+        _chat_deadline.reset(token)
+
+
+def _bounded_wait(seconds):
+    deadline = _chat_deadline.get()
+    return seconds if deadline is None else max(0, min(seconds, deadline - time.monotonic()))
 
 
 class LLMProvider(Enum):
@@ -936,7 +958,7 @@ class SharedLLMClient:
                 inflight = _InflightCall()
                 self._inflight[cache_key] = inflight
         if not leader:
-            if not inflight.event.wait(getattr(self, "_singleflight_wait", 90.0)):
+            if not inflight.event.wait(_bounded_wait(getattr(self, "_singleflight_wait", 90.0))):
                 trace.finish("singleflight_timeout", error_class="TIMEOUT")
                 trace.emit()
                 logger.warning("LLM single-flight wait timed out")
@@ -1165,8 +1187,10 @@ class SharedLLMClient:
         attempts = self._retry_attempts_for(request_kind)
         queue_timeout = self._queue_timeout_for(request_kind)
         for attempt in range(attempts):
+            if _bounded_wait(1) <= 0:
+                return None
             acquire_started = time.perf_counter()
-            acquired = self._request_semaphore.acquire(timeout=queue_timeout)
+            acquired = self._request_semaphore.acquire(timeout=_bounded_wait(queue_timeout))
             queue_wait_seconds = time.perf_counter() - acquire_started
             if not acquired:
                 last_error = TimeoutError("AI_REQUEST_QUEUE_TIMEOUT")
@@ -1210,7 +1234,7 @@ class SharedLLMClient:
                     attempt + 1,
                     attempts,
                 )
-                time.sleep(delay)
+                time.sleep(_bounded_wait(delay))
         self._record_failure(state, last_error)
         return None
 
@@ -1260,6 +1284,11 @@ class SharedLLMClient:
         }
         if stream:
             kwargs["stream"] = True
+        elif _chat_deadline.get() is not None:
+            remaining = _bounded_wait(getattr(self, "_provider_timeout", 30.0))
+            if not remaining:
+                raise TimeoutError("AI_CHAT_DEADLINE")
+            kwargs["timeout"] = remaining
         if state.provider is LLMProvider.ZHIPU:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         return state.client.chat.completions.create(**kwargs)

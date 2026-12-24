@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
 from .contracts import AgentResult, AgentRole, Stage3MessageKind, Stage3Target
-from .coverage import _evidence_covers_concept, _is_concrete_explanation
+from .coverage import _is_concrete_explanation
 from .intent import (
     ForumIntent,
     ForumRouting,
@@ -149,14 +149,13 @@ class Stage3Orchestrator:
         if not text:
             return True
         normalized = re.sub(r"\s+", "", text).casefold()
+        # A negated program outcome ("所以不会越界") is not a request
+        # for help. Keep explicit uncertainty and short answers with Teacher.
         if any(marker in normalized for marker in _STUDENT_HELP_MARKERS):
             return True
-        if _looks_like_question(text) and not _is_concrete_explanation(text):
-            return True
-        if not _is_concrete_explanation(text):
-            return True
-        concept = str(pending.get("concept") or "").strip()
-        return bool(concept) and not _evidence_covers_concept(concept, text)
+        # The offline coverage heuristic recognizes only a few topics. It
+        # cannot decide whether an explanation may reach the assessor.
+        return not _is_concrete_explanation(text)
 
     def _legacy_student_question_exists(self) -> bool:
         """Recognize a Student question saved before ``pending_probe.question``.
@@ -425,18 +424,15 @@ def _pending_probe_has_question(value: Any) -> bool:
     )
 
 
-def _looks_like_question(value: str) -> bool:
-    text = str(value or "").strip()
-    return bool(
-        text.endswith(("?", "？", "吗", "呢"))
-        or text.startswith(("为什么", "为何", "怎么", "如何", "什么", "请问", "能不能", "可不可以"))
-    )
-
-
 _STUDENT_HELP_MARKERS = (
     "不知道",
     "不懂",
-    "不会",
+    "我不会",
+    "不会做",
+    "不会写",
+    "不会用",
+    "不会算",
+    "不会解",
     "不太会",
     "不清楚",
     "没学会",

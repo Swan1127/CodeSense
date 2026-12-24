@@ -139,11 +139,8 @@ def session_elapsed_seconds(session, *, now=None):
 def _stage_progress(session, lifecycle_status):
     current_stage = _safe_non_negative_int(getattr(session, "current_stage", 1))
     current_stage = min(3, max(1, current_stage or 1))
-    stage1_done = bool(
-        getattr(session, "stage1_description", None)
-        or getattr(session, "stage1_score", None) is not None
-        or current_stage >= 2
-    )
+    # A saved description can belong to a failed assessment.
+    stage1_done = current_stage >= 2 or lifecycle_status == "completed"
     stage2_done = bool(getattr(session, "stage2_completed", False) or current_stage >= 3)
     stage3_done = bool(getattr(session, "stage3_completed", False) or lifecycle_status == "completed")
     completed = [stage1_done, stage2_done, stage3_done]

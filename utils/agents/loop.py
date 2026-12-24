@@ -628,6 +628,8 @@ class AgentLoop:
         request_id: str,
         internal_signals: Optional[Dict[str, Any]] = None,
     ) -> AgentResult:
+        # Only the server-validated "fix_passed" branch calls this method.
+        snapshot.state.status = "complete"
         public_content = dict(tool_result.public_content)
         feedback = _sanitize_public_response(
             str(public_content.get("feedback", "")), self.spec.max_output_chars,

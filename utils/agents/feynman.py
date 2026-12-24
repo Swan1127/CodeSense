@@ -24,9 +24,11 @@ from .contracts import (
     UIAction,
 )
 from .coverage import (
+    _concept_anchors,
     _evidence_covers_concept,
     _is_concrete_explanation,
     load_coverage_config,
+    revision_target,
 )
 from .goal import build_stage3_user_goal
 from .interaction import build_interaction_profile
@@ -147,6 +149,7 @@ class FeynmanCallbacks:
     buggy_code_generator: Optional[BuggyCodeGenerator] = None
     fix_evaluator: Optional[FixEvaluator] = None
     persist_session: Optional[Callable[[Any], None]] = None
+    complete_session: Optional[Callable[..., None]] = None
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc).replace(tzinfo=None)
 
     def memory_store(self) -> MemoryStore:
@@ -545,6 +548,8 @@ class _ForumRoleContextLoop(_RoleContextLoop):
                 snapshot=snapshot,
                 tool_results=tool_results,
             )
+            if isinstance(decision, AgentResult):
+                return decision
             if assessment_retry_needed and self._has_tool_call(
                 decision,
                 "assess_teaching_progress",
@@ -569,7 +574,12 @@ class _ForumRoleContextLoop(_RoleContextLoop):
                 )
                 if isinstance(retry_decision, AgentResult):
                     return retry_decision
-                decision = retry_decision
+                decision = self._fallback_protocol_decision(
+                    retry_decision, user_message=user_message, input_kind=input_kind,
+                    request_id=request_id, snapshot=snapshot, tool_results=tool_results,
+                )
+                if isinstance(decision, AgentResult):
+                    return decision
             if (
                 self.role is AgentRole.TEACHER_AGENT
                 and internal_signals.get("student_probe")
@@ -647,6 +657,14 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             total_tool_calls += batch_size
 
             for call in decision.tool_calls:
+                # Public dialogue may assess the learner's explanation, but
+                # the server owns the transition to review and the learner
+                # owns the actual fix. Never grade model-generated answers.
+                if self._active_event_metadata.get("message_kind") == Stage3MessageKind.USER_MESSAGE.value:
+                    if call.name == "evaluate_fix":
+                        return self._failure("FIX_SUBMISSION_REQUIRED", request_id)
+                    if call.name == "generate_buggy_attempt" and not self._must_generate_code(snapshot, input_kind):
+                        return self._failure("CODE_REVIEW_NOT_READY", request_id)
                 executions = self._execute_tool(call, context, request_id)
                 for index, execution in enumerate(executions):
                     result = execution.result
@@ -737,7 +755,7 @@ class _ForumRoleContextLoop(_RoleContextLoop):
         request_id: str,
         snapshot: MemorySnapshot,
         tool_results: List[Dict[str, Any]],
-    ) -> AgentDecision:
+    ) -> AgentDecision | AgentResult:
         """Keep the Stage 3 protocol moving when structured AI is unavailable.
 
         A provider outage must not turn the forum into a repeating generic
@@ -787,6 +805,10 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             ))
 
         if _is_concrete_explanation(user_message):
+            # Outside the offline vocabulary, inability to assess is not
+            # evidence of a student's partial understanding.
+            if len(_concept_anchors(target["concept"])) < 2:
+                return self._failure("ASSESSMENT_UNAVAILABLE", request_id)
             evidence = user_message.strip()[:MAX_EVIDENCE_CHARS]
             assessment = (
                 "covered"
@@ -1180,10 +1202,8 @@ class DualFeynmanRuntime:
         if not concepts:
             return None
 
-        max_budget = len(concepts) * config.max_probes_per_concept
-        if state.student_rounds >= max_budget:
-            return None
-
+        # Opening questions and provider fallbacks count as dialogue rounds,
+        # but do not consume a concept's assessment budget.
         pending = state.pending_probe
         if isinstance(pending, Mapping):
             concept = str(pending.get("concept") or "").strip()
@@ -1447,9 +1467,14 @@ class DualFeynmanRuntime:
             if normalized is not None:
                 return normalized
         trigger = self.next_student_probe_trigger()
-        if trigger is None:
-            return None
-        snapshot.state.student_probe_intent = dict(trigger)
+        if trigger is not None:
+            snapshot.state.student_probe_intent = dict(trigger)
+        else:
+            correction = revision_target(snapshot.state, self._key_concepts(), self._coverage_config())
+            if not correction:
+                return None
+            snapshot.state.pending_probe = correction
+            trigger = self._student_probe_trigger(**correction)
         self.memory.append_event(
             self.session.id,
             "state_snapshot",
@@ -1530,6 +1555,9 @@ class DualFeynmanRuntime:
             self.callbacks.save_session(self.session)
 
     def _complete_session(self, feedback: str, request_id: Optional[str], *, source: str) -> None:
+        if self.callbacks.complete_session is not None:
+            self.callbacks.complete_session(self.session, feedback, request_id, source)
+            return
         has_validated_pass = any(
             event.event_type == "stage_pass"
             and event.metadata.get("validated") is True

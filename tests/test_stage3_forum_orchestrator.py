@@ -1143,3 +1143,88 @@ def test_student_explanation_without_assessment_is_retried_once_with_server_cons
     assert state.pending_probe == {"concept": "不变量", "dimension": "core"}
     assert len(model.calls) == 3
     assert "必须先调用 assess_teaching_progress" in model.calls[1]["system_prompt"]
+
+
+def test_tree_explanation_reaches_assessor_and_outage_does_not_label_student():
+    runtime, _, _ = make_runtime(model=StructuredDecisionModel(UnavailableClient()))
+    runtime.preset.key_steps = ["递归处理左子树，再访问当前节点，最后处理右子树。"]
+    forum = Stage3Orchestrator(runtime)
+    forum.handle_user_message("请小明先问我。", target_role="student_agent", request_id="intro")
+    answer = "因为中序遍历要先遍历左子树，所以左子树递归返回后才访问根节点，最后递归遍历右子树。"
+    failure = forum.handle_user_message(answer, target_role="student_agent", request_id="offline")
+    assert failure.primary.error_code == "ASSESSMENT_UNAVAILABLE"
+    state = runtime.memory.load(runtime.session.id).state
+    assert state.pending_probe and not state.concept_coverage
+    runtime.model = SequencedModel([AgentDecision(tool_calls=[ToolCall(
+        "assess", "assess_teaching_progress", {"assessment": "covered", "evidence": answer},
+    )])])
+    runtime.callbacks.buggy_code_generator = lambda context: {
+        "buggy_code": "int main() { return 1; }",
+        "bugs": [{"description": "返回值错误", "correct_version": "return 0;"}],
+        "message": "检查返回值",
+    }
+    runtime.tools = runtime.callbacks.tool_registry()
+    recovered = forum.handle_user_message(answer, target_role="student_agent", request_id="recovered")
+    assert recovered.primary.ui_action is UIAction.SHOW_CODE_REVIEW
+    assert runtime.memory.load(runtime.session.id).state.learning_evidence[0]["evidence"] == answer
+
+
+def test_after_probe_limit_only_a_valid_correction_can_open_review():
+    runtime, _, _ = make_runtime(
+        model=StructuredDecisionModel(UnavailableClient()),
+        buggy_code_generator=lambda context: {
+            "buggy_code": "int main() { return 1; }",
+            "bugs": [{"description": "返回值错误", "correct_version": "return 0;"}],
+            "message": "检查返回值",
+        },
+    )
+    runtime.preset.key_steps = ["循环边界"]
+    forum = Stage3Orchestrator(runtime)
+    for i, message in enumerate([
+        "小明，请先问我。",
+        "因为每次都要处理一个数据，所以我会用变量记录次数。",
+        "因为每一次都要记录数值，所以要先声明一个变量保存它。",
+    ]):
+        forum.handle_user_message(message, target_role="student_agent", request_id=f"probe-{i}")
+    state = runtime.memory.load(runtime.session.id).state
+    assert state.coverage_score == 0.5 and not state.pending_probe and not state.ready_for_code
+    assert state.concept_coverage[0]["attempts"] == 2
+    assert not runtime.generate_buggy_attempt(request_id="too-early", enforce_ready=True).success
+    result = forum.handle_user_message(
+        "因为循环的边界是 n，所以 i < n 时继续，避免访问数组越界。",
+        target_role="student_agent", request_id="revision",
+    )
+    assert result.primary.ui_action is UIAction.SHOW_CODE_REVIEW
+    entry = runtime.memory.load(runtime.session.id).state.concept_coverage[0]
+    assert entry["attempt_event_ids"] == ["probe-1", "probe-2"]
+    assert entry["used_dimensions"] == ["core", "edge_case"]
+    assert entry["evidence_event_ids"] == ["revision"]
+
+
+def test_public_model_cannot_invent_an_early_review():
+    runtime, _, event_store = make_runtime(decisions=[
+        AgentDecision(tool_calls=[ToolCall("premature", "generate_buggy_attempt", {})]),
+    ])
+    result = Stage3Orchestrator(runtime).handle_user_message(
+        "因为循环需要累加，所以要先准备一个变量存储数值。",
+        target_role="student_agent", request_id="premature",
+    )
+    assert result.primary.error_code == "CODE_REVIEW_NOT_READY"
+    assert not any(event.event_type == "buggy_attempt" for event in event_store.events)
+
+
+def test_negative_program_outcome_is_not_a_request_for_teacher_help():
+    runtime, _, _ = make_runtime(model=StructuredDecisionModel(UnavailableClient()))
+    forum = Stage3Orchestrator(runtime)
+    forum.handle_user_message("请小明先问我。", target_role="student_agent", request_id="intro")
+    help_turn = forum.handle_user_message(
+        "我不会写循环，因为我不明白数组的边界。", target_role="student_agent", request_id="help",
+    )
+    assert help_turn.primary.agent is AgentRole.TEACHER_AGENT
+    assert runtime.memory.load(runtime.session.id).state.coverage_score == 0
+    explanation = forum.handle_user_message(
+        "因为循环的边界是 n，所以只在 i < n 时访问就不会越界。",
+        target_role="student_agent", request_id="answer",
+    )
+    assert explanation.primary.agent is AgentRole.STUDENT_AGENT
+    assert runtime.memory.load(runtime.session.id).state.coverage_score == 0.5

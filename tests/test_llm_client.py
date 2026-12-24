@@ -336,3 +336,19 @@ def test_safe_zhipu_post_retries_error_code_1305(monkeypatch):
     assert response.status_code == 200
     assert len(session.calls) == 2
     assert session.calls[0][1]["json"]["model"] == "glm-4.5-flash"
+
+
+def test_chat_time_budget_is_shared_and_restored(monkeypatch):
+    provider = FakeProviderClient(["first", "after"])
+    client = make_client({LLMProvider.ZHIPU: provider})
+    now = [10.0]
+    monkeypatch.setattr(llm_module.time, "monotonic", lambda: now[0])
+    with llm_module.chat_time_budget(5):
+        now[0] += 2
+        assert client.chat([{"role": "user", "content": "one"}]) == "first"
+        assert provider.completions.calls[0]["timeout"] == 3
+        now[0] += 4
+        assert client.chat([{"role": "user", "content": "two"}]) is None
+    assert client.chat([{"role": "user", "content": "three"}]) == "after"
+    assert len(provider.completions.calls) == 2
+    assert "timeout" not in provider.completions.calls[1]

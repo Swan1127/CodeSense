@@ -9,7 +9,7 @@ import os
 import traceback
 import uuid
 import re
-from datetime import datetime as dt
+from datetime import datetime as dt, timedelta
 import math
 
 from flask import Blueprint, abort, render_template, request, jsonify, session, Response, current_app
@@ -38,6 +38,7 @@ from utils.agents.feynman import build_feynman_runtime
 from utils.agents.goal import build_stage3_user_goal
 from utils.agents.memory import MemoryStore, SqlAlchemyEventStore
 from utils.agents.orchestrator import Stage3Orchestrator
+from utils.agents.tools import MAX_FIXED_CODE_CHARS
 from services.demo_experience import (
     DEMO_STUDENT_ID,
     is_demo_guided_assignment,
@@ -45,9 +46,10 @@ from services.demo_experience import (
     ensure_demo_guided_preset,
 )
 from services.demo_database import current_demo_run_id, is_active_demo_run
+from services.llm_client import chat_time_budget
 from services.learning_capture import (
     LearningCaptureConflict, captured_ai_sse_response, finish_ai_turn, get_annotation_revision,
-    get_attempt, legacy_in_progress_session, start_ai_turn,
+    end_guided_intervals, get_attempt, legacy_in_progress_session, lock_thinking_session, start_ai_turn,
 )
 from services.session_lifecycle import (
     LIFECYCLE_STATUSES,
@@ -58,6 +60,7 @@ from services.session_lifecycle import (
 )
 
 thinking = Blueprint('thinking', __name__, url_prefix='/thinking')
+GUIDED_AI_BUDGET_SECONDS = 90  # Leave time for persistence before the 120s client deadline.
 
 
 def _extract_stage3_message(data: dict) -> str:
@@ -78,6 +81,12 @@ def _request_id(data: dict) -> str:
     return value[:80] if value else uuid.uuid4().hex
 
 
+def _capture_request_id(request_id):
+    if len(request_id) > 64 or not re.fullmatch(r'[A-Za-z0-9_.:-]+', request_id):
+        return hashlib.sha256(request_id.encode('utf-8')).hexdigest()
+    return request_id
+
+
 def _start_guided_turn(thinking_session, request_id, *, channel, question, stage, context=None, code=None):
     attempt_id = thinking_session.attempt_id
     if attempt_id is None:
@@ -87,13 +96,24 @@ def _start_guided_turn(thinking_session, request_id, *, channel, question, stage
             raise LearningCaptureConflict('做题轮次已更新，请刷新页面')
         thinking_session.attempt_id = attempt.id
         attempt_id = attempt.id
-    if len(request_id) > 64 or not re.fullmatch(r'[A-Za-z0-9_.:-]+', request_id):
-        request_id = hashlib.sha256(request_id.encode('utf-8')).hexdigest()
+    request_id = _capture_request_id(request_id)
     turn, created = start_ai_turn(
         thinking_session.student_id, thinking_session.assignment_id,
         channel=channel, question=question, stage=stage, attempt_id=attempt_id,
         request_id=request_id, context=context, code=code,
     )
+    if channel.startswith('feynman_') and created:
+        # start_ai_turn holds the attempt lock. Claim the operation before
+        # starting SSE, then release the transaction before contacting AI.
+        if not _stage3_session_is_active(lock_thinking_session(thinking_session.id)):
+            raise LearningCaptureConflict('会话状态已更新')
+        pending = AIChatTurn.query.filter_by(
+            attempt_id=attempt_id, status='generating', stage='feynman',
+        ).filter(AIChatTurn.id != turn.id).with_for_update().all()
+        for other in pending:
+            if other.asked_at > dt.utcnow() - timedelta(minutes=3):
+                raise LearningCaptureConflict('上一轮仍在处理中')
+            finish_ai_turn(other.id, status='interrupted')
     db.session.commit()
     return turn, created
 
@@ -336,7 +356,36 @@ def _stage3_runtime(data: dict):
     preset = AssignmentThinkingPreset.query.filter_by(assignment_id=thinking_session.assignment_id).first()
     if not assignment or not preset:
         return thinking_session, None, 'STAGE3_UNAVAILABLE'
-    return thinking_session, build_feynman_runtime(thinking_session, assignment, preset), None
+    runtime = build_feynman_runtime(thinking_session, assignment, preset)
+    if getattr(runtime, 'callbacks', None) is not None:
+        runtime.callbacks.complete_session = lambda ts, feedback, request_id, source: (
+            _finish_stage3(ts, feedback, request_id, source, data.get('total_time_seconds'))
+        )
+    return thinking_session, runtime, None
+
+
+def _finish_stage3(ts, feedback, request_id, source, elapsed):
+    """Called only by the runtime's validated fix or complete_goal path.
+
+    Flush the pass and terminal state together. The captured reply and any
+    demo submission join this transaction before the SSE done event.
+    """
+    get_attempt(ts.student_id, ts.assignment_id, expected_attempt_id=ts.attempt_id)
+    ts = lock_thinking_session(ts.id)
+    if _stage3_completion_is_verified(ts):
+        return
+    if not _stage3_session_is_active(ts):
+        raise LearningCaptureConflict('学习会话已变更')
+    ts.stage3_completed = True
+    ts.status = 'completed'
+    ts.completed_at = dt.utcnow()
+    ts.total_time_seconds = max(0, min(86400, _safe_int(elapsed, 0)))
+    _log_event(ts.id, 3, 'stage_pass', 'system', feedback, metadata={
+        'validated': True, 'source': source, 'request_id': request_id,
+        'timer_recorded': elapsed is not None,
+    })
+    end_guided_intervals(ts.attempt_id, ts.completed_at)
+    db.session.flush()
 
 
 def _stage3_session_is_active(thinking_session) -> bool:
@@ -386,19 +435,23 @@ def _stage3_runtime_error_response(error_code: str):
 
 
 def _stage3_completion_is_verified(thinking_session) -> bool:
+    return _validated_stage3_pass(thinking_session) is not None
+
+
+def _validated_stage3_pass(thinking_session):
     if (
         getattr(thinking_session, 'current_stage', None) != 3
         or not bool(getattr(thinking_session, 'stage2_completed', False))
         or not bool(getattr(thinking_session, 'stage3_completed', False))
         or getattr(thinking_session, 'status', None) != 'completed'
     ):
-        return False
+        return None
     stage_pass_logs = ThinkingStageLog.query.filter_by(
         session_id=thinking_session.id,
         stage=3,
         event_type='stage_pass',
     ).order_by(ThinkingStageLog.created_at.asc(), ThinkingStageLog.id.asc()).all()
-    return any((log.get_metadata() or {}).get('validated') is True for log in stage_pass_logs)
+    return next((log for log in stage_pass_logs if (log.get_metadata() or {}).get('validated') is True), None)
 
 
 def _stage3_request_result(session_id: int, request_id: str):
@@ -517,7 +570,8 @@ def _run_stage3_forum_turn(ts, runtime, message, request_id, target_role, reply_
     return payload
 
 
-def _record_stage3_reply(turn_id, work):
+@chat_time_budget(GUIDED_AI_BUDGET_SECONDS)
+def _record_stage3_reply(turn_id, work, ts):
     try:
         payload = work()
         if not isinstance(payload, dict):
@@ -527,10 +581,15 @@ def _record_stage3_reply(turn_id, work):
         if not isinstance(primary, dict):
             primary = payload
         reply = primary.get('response') or primary.get('feedback') or primary.get('message')
+        submission = None
+        if ts.status == 'completed' and _stage3_completion_is_verified(ts):
+            submission = _record_demo_guided_submission(ts)
         _complete_guided_turn(
             turn_id, reply if isinstance(reply, str) else None,
             'failed' if primary.get('success') is False else 'completed',
         )
+        if submission is not None:
+            _refresh_demo_analysis()
         return payload
     except Exception:
         db.session.rollback()
@@ -591,10 +650,10 @@ def _dispatch_stage3_chat(target_role=None):
     turn_id = turn.id
     if wants_sse():
         return _stage3_stream_response(
-            lambda: _unwrap_stage3_error(_record_stage3_reply(turn_id, work)),
+            lambda: _unwrap_stage3_error(_record_stage3_reply(turn_id, work, ts)),
             start_message, turn_id=turn_id,
         )
-    payload = _record_stage3_reply(turn_id, work)
+    payload = _record_stage3_reply(turn_id, work, ts)
     return payload if isinstance(payload, tuple) else jsonify(payload)
 
 
@@ -930,14 +989,15 @@ def _record_demo_guided_submission(thinking_session):
         Submission.assignment_id == assignment.id,
         Submission.code.like(f'{marker}%'),
     ).first()
-    if not submission:
-        submission = Submission(
-            student_id=current_user.student_id,
-            assignment_id=assignment.id,
-            code=marker,
-            language='c',
-        )
-        db.session.add(submission)
+    if submission:
+        return None
+    submission = Submission(
+        student_id=current_user.student_id,
+        assignment_id=assignment.id,
+        code=marker,
+        language='c',
+    )
+    db.session.add(submission)
 
     # 阶段一已经是百分制，示范提交也直接使用同一评分约定。
     stage1_score = float(thinking_session.stage1_score or 80)
@@ -1001,9 +1061,11 @@ def _record_demo_guided_submission(thinking_session):
             if student_scores else 0.0
         )
 
-    db.session.commit()
+    return submission
 
-    # 完成记录写入后按正常提交路径刷新临时 AI 分析。
+
+def _refresh_demo_analysis():
+    # 只在首次提交成功后刷新，分析故障不影响学习结果。
     try:
         from models import AbilityTrend
         from tasks.ability_analysis import trigger_analysis_if_needed
@@ -1011,13 +1073,10 @@ def _record_demo_guided_submission(thinking_session):
         AbilityTrend.mark_as_outdated(current_user.student_id)
         trigger_analysis_if_needed(
             current_user.student_id,
-            demo_run_id=run_id,
+            demo_run_id=current_demo_run_id(),
         )
     except Exception as error:
         current_app.logger.warning('引导式学习完成后的 AI 刷新未启动: %s', error)
-
-    return submission
-
 
 # ============================================================
 # 页面路由
@@ -1314,11 +1373,14 @@ def stage1_submit():
         if not assignment or not can_access_assignment(assignment, current_user):
             return jsonify({'error': '无权访问该作业'}), 403
 
+        @chat_time_budget(GUIDED_AI_BUDGET_SECONDS)
         def evaluate_submission():
             # AI评判
             score, feedback = evaluate_description(description, key_steps, assignment.title)
 
             # 更新会话
+            if not _stage1_session_is_active(lock_thinking_session(session_id)):
+                return {'success': False, 'error': '学习进度已更新，请同步状态'}
             ts.stage1_description = description
             ts.stage1_score = score
 
@@ -1502,6 +1564,7 @@ def stage2_verify():
         if any(str(key) not in valid_step_ids for key in quiz_answers):
             return _stage2_runtime_error_response('INVALID_PAYLOAD')
 
+        @chat_time_budget(GUIDED_AI_BUDGET_SECONDS)
         def verify_submission():
             passed = True
             wrong_steps = []
@@ -1515,6 +1578,7 @@ def stage2_verify():
 
             from utils.thinking_ai import check_quiz_equivalence
             wrong_step_explanations = {}
+            unavailable = False
 
             for step in quiz_steps:
                 step_id = str(step.get('step_id', ''))
@@ -1528,9 +1592,12 @@ def stage2_verify():
                     student_answer=student_raw,
                     correct_answer=correct_raw,
                     question=step.get('question', ''),
-                    reference_code=preset.reference_code or ''
+                    reference_code=preset.reference_code or '',
+                    report_unavailable=True,
                 )
-
+                if equiv_check.get('equivalent') is None:
+                    unavailable = True
+                    break
                 if equiv_check.get('equivalent'):
                     continue
                 passed = False
@@ -1539,8 +1606,18 @@ def stage2_verify():
                     equiv_check.get('reason') or step.get('explanation', '请再想想')
                 )
 
+            if not _stage2_session_is_active(lock_thinking_session(session_id)):
+                return {'success': False, 'error': '学习进度已更新，请同步状态'}
             ts.stage2_block_order = json.dumps(quiz_answers, ensure_ascii=False)
             revision = get_annotation_revision(ts.assignment_id)
+            if unavailable:
+                # Preserve the answer, but keep provider failures out of
+                # incorrect-answer counts and knowledge-gap analysis.
+                _log_event(session_id, 2, 'verification_unavailable', 'system', '', metadata={
+                    'answers': quiz_answers, 'annotation_revision_id': revision.id,
+                })
+                db.session.commit()
+                return {'success': False, 'feedback': '暂时无法核对答案，已保留填写内容，请稍后重试。'}
             _log_event(
                 session_id, 2, 'verify_attempt', 'student', '',
                 metadata={
@@ -2199,10 +2276,10 @@ def stage3_write_code():
 
         if wants_sse():
             return _stage3_stream_response(
-                lambda: _record_stage3_reply(turn_id, work),
+                lambda: _record_stage3_reply(turn_id, work, ts),
                 start_message, turn_id=turn_id,
             )
-        return jsonify(_record_stage3_reply(turn_id, work))
+        return jsonify(_record_stage3_reply(turn_id, work, ts))
     except LearningCaptureConflict:
         return _stage3_capture_conflict()
     except Exception:
@@ -2223,13 +2300,29 @@ def stage3_fix_code():
         fixed_code = data.get('fixed_code', '')
         if not isinstance(fixed_code, str):
             return jsonify({'error': '修复后的代码格式不正确'}), 400
-        if len(fixed_code) > 200000:
-            return jsonify({'error': '代码不能超过 200000 个字符'}), 413
+        if len(fixed_code) > MAX_FIXED_CODE_CHARS:
+            return jsonify({'error': f'修复内容不能超过 {MAX_FIXED_CODE_CHARS} 个字符，可描述修复方案'}), 413
         start_message = '老师Agent正在验证你的修复...'
         ts, runtime, error_code = _stage3_runtime(data)
+        request_id = _request_id(data)
+        if (error_code == 'STAGE3_NOT_ACTIVE' and data.get('request_id')
+                and _stage3_completion_is_verified(ts)
+                and can_access_assignment(ts.assignment, current_user)):
+            # A lost final response may be replayed only by its original
+            # owner with the identical request, attempt and code snapshot.
+            prior = AIChatTurn.query.filter_by(
+                student_id=ts.student_id, attempt_id=ts.attempt_id, channel='feynman_fix',
+                request_id=_capture_request_id(request_id), status='completed',
+            ).first()
+            if prior and prior.code_version and prior.code_version.source_code == fixed_code:
+                result = _stage3_request_result(ts.id, request_id)
+                if result and result.success and result.public_content.get('correct') is True:
+                    payload = _stage3_payload_with_goal(result.to_public_dict(), ts)
+                    return _stage3_stream_response(lambda: payload, start_message) if wants_sse() else jsonify(payload)
         if error_code:
             return _stage3_validation_response(_stage3_runtime_error_response(error_code), start_message)
-        request_id = _request_id(data)
+        if not fixed_code.strip():
+            return jsonify({'error': '请提交修复内容'}), 400
         turn, created = _start_guided_turn(
             ts, request_id, channel='feynman_fix', question=None, stage=3, code=fixed_code,
         )
@@ -2238,15 +2331,18 @@ def stage3_fix_code():
         turn_id = turn.id
 
         def work():
+            event_store = getattr(runtime.memory, 'event_store', None)
+            if isinstance(event_store, SqlAlchemyEventStore):
+                event_store.defer_after_claim = True
             result = runtime.evaluate_fix(fixed_code, request_id=request_id)
             return _stage3_payload_with_goal(result.to_public_dict(), ts, runtime)
 
         if wants_sse():
             return _stage3_stream_response(
-                lambda: _record_stage3_reply(turn_id, work),
+                lambda: _record_stage3_reply(turn_id, work, ts),
                 start_message, turn_id=turn_id,
             )
-        return jsonify(_record_stage3_reply(turn_id, work))
+        return jsonify(_record_stage3_reply(turn_id, work, ts))
     except LearningCaptureConflict:
         return _stage3_capture_conflict()
     except Exception:
@@ -2259,7 +2355,7 @@ def stage3_fix_code():
 @login_required
 @student_required
 def complete_session():
-    """手动标记完成（用于阶段3判定通过后）"""
+    """兼容旧页面，仅确认已经过服务端验证的完成记录。"""
     try:
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
@@ -2276,21 +2372,27 @@ def complete_session():
         assignment = Assignment.query.get(ts.assignment_id)
         if not assignment or not can_access_assignment(assignment, current_user):
             return jsonify({'error': '无权访问该作业'}), 403
-        if not _stage3_completion_is_verified(ts):
+        ts = lock_thinking_session(ts.id)
+        stage_pass = _validated_stage3_pass(ts)
+        if stage_pass is None:
             return jsonify({
                 'error': '阶段3尚未通过服务端完成校验',
                 'error_code': 'STAGE3_COMPLETION_NOT_VERIFIED',
             }), 409
 
-        ts.total_time_seconds = total_time
-
-        _record_demo_guided_submission(ts)
-
+        metadata = stage_pass.get_metadata()
+        if not ts.total_time_seconds and not metadata.get('timer_recorded') and 'total_time_seconds' in data:
+            ts.total_time_seconds = total_time
+            stage_pass.metadata_json = json.dumps({**metadata, 'timer_recorded': True}, ensure_ascii=False)
+        submission = _record_demo_guided_submission(ts)
         db.session.commit()
+        if submission is not None:
+            _refresh_demo_analysis()
 
-        return jsonify({'success': True})
+        return jsonify({'success': True, 'session_lifecycle': session_lifecycle_payload(ts)})
 
     except Exception:
+        db.session.rollback()
         current_app.logger.exception('完成学习会话失败')
         return jsonify({'error': '完成学习会话失败，请稍后重试'}), 500
 
@@ -2898,7 +3000,7 @@ def debug_jump_stage():
             ts.stage3_completed = True
             ts.status = 'completed'
             ts.completed_at = dt.utcnow()
-            _record_demo_guided_submission(ts)
+            submission = _record_demo_guided_submission(ts)
 
         if target_stage == 3:
             assignment = Assignment.query.get(ts.assignment_id)
@@ -2908,6 +3010,8 @@ def debug_jump_stage():
             _ensure_stage3_initial_prompt(ts, assignment, preset)
 
         db.session.commit()
+        if target_stage == 4 and submission is not None:
+            _refresh_demo_analysis()
         return jsonify({'success': True, 'current_stage': ts.current_stage, 'status': ts.status})
     except Exception:
         db.session.rollback()

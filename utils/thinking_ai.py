@@ -1263,7 +1263,8 @@ def _parse_json_object(text: str, default: dict = None) -> dict:
     return default or {}
 
 
-def check_quiz_equivalence(student_answer: str, correct_answer: str, question: str, reference_code: str) -> dict:
+def check_quiz_equivalence(student_answer: str, correct_answer: str, question: str, reference_code: str,
+                           *, report_unavailable: bool = False) -> dict:
     """
     使用大模型对学生填写的 C++ 代码行与标准预设进行语义等价性检查。
     返回 dict: {'equivalent': bool, 'reason': str}
@@ -1273,7 +1274,7 @@ def check_quiz_equivalence(student_answer: str, correct_answer: str, question: s
     
     client = SharedLLMClient()
     if not client.is_available():
-        return {'equivalent': False, 'reason': 'AI 评估服务不可用'}
+        return {'equivalent': None if report_unavailable else False, 'reason': 'AI 评估服务不可用'}
         
     system_prompt = """你是一个 C++ 编程教学评估专家。
 你的任务是判断学生在逐步填空答题时输入的 C++ 代码片段，是否与预设的标准答案在语义、逻辑和编译运行效果上是完全等价的。
@@ -1333,8 +1334,8 @@ def check_quiz_equivalence(student_answer: str, correct_answer: str, question: s
                 'equivalent': data['equivalent'],
                 'reason': reason
             }
-        except Exception as e:
-            print(f"解析等价性检查 JSON 失败: {e}, 原始响应: {response}")
-            
-    return {'equivalent': False, 'reason': '检查失败'}
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+    return {'equivalent': None if report_unavailable else False, 'reason': '检查失败'}
 
