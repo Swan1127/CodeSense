@@ -49,6 +49,8 @@ def capture_context(tmp_path, monkeypatch):
         db.session.flush()
         preset = AssignmentThinkingPreset(
             assignment_id=assignment.id, status="ready", key_steps=json.dumps(["检查数组下标"]),
+            reference_code="int main(){return 0;}",
+            quiz_steps=json.dumps([{"step_id": 1, "type": "fill", "question": "返回值", "correct_answer": "0"}]),
         )
         case = _TestCase(assignment_id=assignment.id, input_data="1\n7", expected_output="7")
         point = AssignmentKnowledgePoint(assignment_id=assignment.id, knowledge_point="数组")

@@ -89,7 +89,10 @@ class DemoGuidedLearningTestCase(unittest.TestCase):
         self.assertTrue(payload['success'])
         self.assertEqual(payload['preset']['status'], 'ready')
         self.assertGreaterEqual(len(payload['preset']['key_steps']), 3)
-        self.assertGreaterEqual(len(payload['preset']['blocks']), 6)
+        self.assertNotIn('blocks', payload['preset'])
+        self.assertNotIn('parts', payload['preset'])
+        for step in payload['preset']['quiz_steps']:
+            self.assertFalse({'correct_answer', 'explanation', 'code_line'} & step.keys())
         self.assertGreaterEqual(len(payload['preset']['quiz_steps']), 3)
         self.assertTrue(payload['preset']['algorithm_summary'])
         self.assertEqual(payload['preset']['difficulty']['feynman_rounds'], 2)

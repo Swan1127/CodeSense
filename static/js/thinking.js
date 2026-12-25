@@ -714,7 +714,7 @@
                 showScoreResult(data.score, data.feedback, data.passed);
 
                 if (data.passed) {
-                    showNotification('🎉 思路描述通过！进入积木编程阶段', 'success');
+                    showNotification('🎉 思路描述通过！进入程序构建阶段', 'success');
                     // 后端此刻已把会话推进到阶段二。同步一次生命周期，
                     // 让“服务器观察时间/下一步”在切换时刷新，而不是停在
                     // 会话创建时的快照（0分0秒、下一步指向阶段一）。
@@ -800,6 +800,26 @@
     // ============================================================
     // Stage 2: Step-by-Step Quiz (Choice / Fill-in-the-Blank)
     // ============================================================
+    function quizDraftKey() {
+        return 'guided:quiz:' + [state.lifecycle?.student_id, state.assignmentId, state.attemptId,
+            state.sessionId, state.preset?.quiz_version].join(':');
+    }
+
+    function updateQuizAnswer(stepId, value) {
+        if (state.quizAnswers[stepId] === value) return;
+        state.quizAnswers[stepId] = value;
+        const card = document.getElementById('quiz-step-' + stepId);
+        card?.classList.remove('quiz-step-correct', 'quiz-step-wrong');
+        const feedback = document.getElementById('quiz-feedback-' + stepId);
+        if (feedback) {
+            feedback.textContent = '';
+            feedback.className = 'quiz-step-feedback';
+        }
+        try { sessionStorage.setItem(quizDraftKey(), JSON.stringify(state.quizAnswers)); } catch (_) {}
+        updateQuizPreview();
+        updateStage2AnswerProgress();
+    }
+
     function initStage2() {
         if (!state.preset) {
             showError('\u9884\u8bbe\u6570\u636e\u672a\u52a0\u8f7d');
@@ -820,7 +840,9 @@
                 });
             }
         } else {
-            const greeting = '\u592a\u68d2\u4e86\uff01\u7b2c\u4e00\u9636\u6bb5\u7684\u601d\u8def\u63cf\u8ff0\u987a\u5229\u901a\u5173\uff01\ud83c\udf89\n\n\u63a5\u4e0b\u6765\u662f\u7b2c\u4e8c\u9636\u6bb5\uff1a**\u7a0b\u5e8f\u6784\u5efa**\u3002\u6211\u4eec\u9700\u8981\u901a\u8fc7\u9010\u6b65\u56de\u7b54\u95ee\u9898\u6765\u642d\u5efa\u5b8c\u6574\u7684\u7a0b\u5e8f\u4ee3\u7801\uff1a\n1\ufe0f\u20e3 **\u9605\u8bfb\u9898\u76ee**\uff1a\u6bcf\u9053\u9898\u5bf9\u5e94\u7a0b\u5e8f\u4e2d\u7684\u4e00\u6761\u5173\u952e\u8bed\u53e5\u3002\n2\ufe0f\u20e3 **\u9009\u62e9\u6216\u586b\u7a7a**\uff1a\u9009\u62e9\u9898\u9700\u8981\u4ece\u9009\u9879\u4e2d\u9009\u51fa\u6b63\u786e\u4ee3\u7801\uff0c\u586b\u7a7a\u9898\u9700\u8981\u4f60\u624b\u52a8\u8f93\u5165\u4ee3\u7801\u7247\u6bb5\u3002\n3\ufe0f\u20e3 **\u5b9e\u65f6\u9884\u89c8**\uff1a\u53f3\u4fa7\u4f1a\u5b9e\u65f6\u663e\u793a\u4f60\u6784\u5efa\u51fa\u7684\u5b8c\u6574\u4ee3\u7801\u3002\n4\ufe0f\u20e3 **\u6ce8\u610f\u9677\u9631**\uff1a\u9009\u62e9\u9898\u4e2d\u6709\u4e9b\u9009\u9879\u5305\u542b\u5fae\u5c0f\u7684\u903b\u8f91\u9519\u8bef\uff0c\u8981\u4ed4\u7ec6\u8fa8\u522b\uff01\n\n\u9047\u5230\u56f0\u96be\u968f\u65f6\u53ef\u4ee5\u70b9\u51fb\u3010\u8bf7\u6c42\u63d0\u793a\u3011\u6216\u5728\u4e0b\u65b9\u95ee\u6211\uff01';
+            const greeting = '第一阶段已通过！接下来请逐步回答选择题和填空题。\n\n'
+                + '填空题只需输入空白处的内容。右侧预览会把答案放回题目给出的代码片段。'
+                + '完成后点击“验证代码”，遇到困难可以请求提示。';
             appendCompanionMessage(greeting, 'ai');
         }
 
@@ -842,6 +864,15 @@
             } catch(e) { /* ignore parse errors */ }
         }
 
+        try {
+            const draft = JSON.parse(sessionStorage.getItem(quizDraftKey()) || '{}');
+            for (const step of quizSteps) {
+                const answer = draft[step.step_id];
+                if (typeof answer === 'string' && (step.type !== 'choice' || step.options.includes(answer))) {
+                    state.quizAnswers[step.step_id] = answer;
+                }
+            }
+        } catch (_) {}
         const container = document.getElementById('stage2-quiz-container');
         if (!container) return;
         container.innerHTML = '';
@@ -913,7 +944,7 @@
     }
 
     function onQuizAnswer(stepId, value, inputEl) {
-        state.quizAnswers[stepId] = value;
+        updateQuizAnswer(stepId, value);
         // Update visual selection state
         const card = document.getElementById(`quiz-step-${stepId}`);
         if (card) {
@@ -924,14 +955,10 @@
                 inputEl.closest('.quiz-choice-option').classList.add('selected');
             }
         }
-        updateQuizPreview();
-        updateStage2AnswerProgress();
     }
 
     function onQuizFillInput(stepId, value) {
-        state.quizAnswers[stepId] = value.trim();
-        updateQuizPreview();
-        updateStage2AnswerProgress();
+        updateQuizAnswer(stepId, value.trim());
     }
 
     function getNormalizedIndent(indent) {
@@ -951,7 +978,7 @@
 
         // Group steps by part_name, preserving order
         const parts = [];
-        const partMap = {};
+        const partMap = Object.create(null);
         quizSteps.forEach(step => {
             const pName = step.part_name || '核心程序';
             if (!partMap[pName]) {
@@ -977,7 +1004,9 @@
                 if (answer) {
                     // 判题答案只保存在服务端。预览展示学生当前输入，
                     // 不依赖下发的 correct_answer/code_line。
-                    preview += indent + answer + '\n';
+                    const line = step.preview_as_note ? '// ' + answer
+                        : (step.context_before || '') + answer + (step.context_after || '');
+                    preview += indent + line + '\n';
                 } else {
                     preview += indent + `// Step ${step.step_id}: ???\n`;
                 }
@@ -991,21 +1020,10 @@
         }
     }
 
-    function normalizeCppCode(code) {
-        if (!code) return '';
-        let s = code.replace(/\s+/g, ' ').trim();
-        let regex = /\s*([+*\/%=<>!&|^~?:,;\(\)\[\]\{\}-])\s*/g;
-        s = s.replace(regex, '$1');
-        return s;
-    }
-
-    function getQuizAnswers() {
-        return state.quizAnswers || {};
-    }
-
     function verifyQuiz() {
         if (state.isLoading || state.currentStage !== 2) return;
         const quizSteps = state.preset.quiz_steps || [];
+        if (!quizSteps.length) return;
         const answers = state.quizAnswers || {};
 
         // Check if all steps have been answered
@@ -1022,7 +1040,7 @@
             method: 'POST',
             body: JSON.stringify({
                 session_id: state.sessionId,
-                block_order: state.quizAnswers,
+                quiz_version: state.preset.quiz_version,
                 quiz_answers: state.quizAnswers
             })
         }).then(data => {
@@ -1056,6 +1074,7 @@
                 if (data.passed) {
                     showNotification('\ud83c\udf89 \u606d\u559c\uff01\u6240\u6709\u7b54\u6848\u6b63\u786e\uff0c\u4ee3\u7801\u6784\u5efa\u6210\u529f\uff01', 'success');
                     appendCompanionMessage('\u592a\u68d2\u4e86\uff01\u4f60\u7684\u6240\u6709\u7b54\u6848\u90fd\u5b8c\u5168\u6b63\u786e\uff01\u7a0b\u5e8f\u5df2\u7ecf\u6210\u529f\u6784\u5efa\uff01\ud83d\udc4d\n\n\u73b0\u5728\u7cfb\u7edf\u4f1a\u4e3a\u4f60\u4fdd\u5b58\u8fdb\u5ea6\u5e76\u8fdb\u5165\u4e0b\u4e00\u9636\u6bb5\u3002', 'ai');
+                    try { sessionStorage.removeItem(quizDraftKey()); } catch (_) {}
                     // Load the persisted opening question and the same attempt.
                     return startSession();
                 } else {
@@ -1070,26 +1089,19 @@
     }
 
     function requestStage2Hint() {
+        if (state.isLoading || state.currentStage !== 2) return;
         setLoading(true);
         appendCompanionMessage('\u6211\u5728\u6784\u5efa\u7a0b\u5e8f\u65f6\u9047\u5230\u56f0\u96be\uff0c\u8bf7\u7ed9\u6211\u4e00\u4e9b\u5f15\u5bfc\u63d0\u793a\u3002', 'student');
 
-        const quizSteps = state.preset.quiz_steps || [];
         const answers = state.quizAnswers || {};
-        const currentState = quizSteps.map(s => ({
-            step_id: s.step_id,
-            question: s.question,
-            answered: !!answers[s.step_id],
-            student_answer: answers[s.step_id] || null
-        }));
-
         let streamedHint = '';
         let hintPreview = null;
         fetchAIStream('/thinking/api/stage2/hint', {
             method: 'POST',
             body: JSON.stringify({
                 session_id: state.sessionId,
-                current_blocks: Object.keys(answers),
-                quiz_state: currentState,
+                quiz_answers: answers,
+                quiz_version: state.preset.quiz_version,
                 track_hint_display: true
             })
         }, {
@@ -2877,20 +2889,9 @@
             showNotification('必须在阶段一才能使用此功能', 'warning');
             return;
         }
-        if (!state.preset || !state.preset.blocks) {
-            showNotification('无预设积木数据，无法自动填充', 'warning');
-            return;
-        }
-        const nonNoiseBlocks = state.preset.blocks.filter(b => !b.id.startsWith('noise-'));
-        if (nonNoiseBlocks.length === 0) {
-            showNotification('预设积木数据不完整', 'warning');
-            return;
-        }
-
+        const stepTexts = state.preset?.key_steps || [];
         const textareas = document.querySelectorAll('.qa-answer-textarea');
-        if (textareas.length === 0) return;
-
-        const stepTexts = nonNoiseBlocks.map(b => b.label || b.code);
+        if (!stepTexts.length || !textareas.length) return;
         const chunkSize = Math.ceil(stepTexts.length / textareas.length);
         
         textareas.forEach((ta, idx) => {
@@ -2921,7 +2922,7 @@
                 <div class="celebration-icon">🏆</div>
                 <div class="celebration-title">三阶段学习完成！</div>
                 <div class="celebration-subtitle">
-                    你成功完成了思路描述、积木编程和费曼教学三个阶段。<br>
+                    你成功完成了思路描述、程序构建和费曼教学三个阶段。<br>
                     总用时: ${minutes}分${seconds}秒
                 </div>
                 <button class="arena-btn arena-btn-success" onclick="this.closest('.celebration-overlay').remove()">
@@ -2936,6 +2937,9 @@
         state.isLoading = isLoading;
         document.querySelectorAll('button.arena-btn-primary, .arena-btn-send, #stage-2 .arena-btn-success').forEach(btn => {
             btn.disabled = isLoading;
+        });
+        document.querySelectorAll('#stage-2 input, #stage-2 .arena-btn-outline').forEach(el => {
+            el.disabled = isLoading;
         });
         if (state.currentStage >= 3) updateForumComposerState();
     }

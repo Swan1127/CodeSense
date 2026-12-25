@@ -280,6 +280,11 @@ class Stage3Orchestrator:
                 raise ValueError(f"invalid target_role: {requested_role!r}")
             return requested_role, "explicit"
 
+        if (intent.target_role is not AgentRole.TEACHER_AGENT
+                and _is_concrete_explanation(message)
+                and getattr(self.runtime, "needs_correction", lambda: False)()):
+            return AgentRole.STUDENT_AGENT, "correction"
+
         if intent.target_role is AgentRole.TEACHER_AGENT:
             if intent.name == INTENT_ANSWER_TEACHER:
                 # Do not let the reply-to-Teacher intent defeat fairness

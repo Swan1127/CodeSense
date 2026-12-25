@@ -1683,13 +1683,13 @@ class AssignmentThinkingPreset(db.Model):
     assignment = db.relationship('Assignment', backref=db.backref('thinking_preset', uselist=False))
 
     def get_key_steps(self):
-        """获取关键步骤列表"""
-        if not self.key_steps:
-            return []
+        """Use the assignment's original questions as legacy assessment targets, without a write."""
+        from services.thinking_preset import checkpoints
         try:
-            return json.loads(self.key_steps)
-        except (json.JSONDecodeError, TypeError):
-            return []
+            values = json.loads(self.key_steps or "[]")
+        except (ValueError, TypeError):
+            values = []
+        return checkpoints(values) or checkpoints(self.get_difficulty_config().get("guided_questions"))
 
     def get_code_blocks(self):
         """获取代码块列表"""
@@ -1715,13 +1715,15 @@ class AssignmentThinkingPreset(db.Model):
             return []
         try:
             steps = json.loads(self.quiz_steps)
+            if not isinstance(steps, list) or not all(isinstance(item, dict) for item in steps):
+                return []
             if self.reference_code and steps:
                 import re
                 custom_types = re.findall(r'(?:struct|class)\s+\w+\s*\{(?:[^{}]|\{[^{}]*\})*?\};', self.reference_code, re.DOTALL)
                 if custom_types:
                     types_str = "\n".join(custom_types) + "\n\n"
                     first_step = steps[0]
-                    if 'part_header' in first_step:
+                    if isinstance(first_step.get('part_header'), str):
                         header = first_step.get('part_header') or ''
                         # Avoid duplicate injection
                         first_type_name = re.search(r'(?:struct|class)\s+(\w+)', custom_types[0])
@@ -1739,7 +1741,12 @@ class AssignmentThinkingPreset(db.Model):
         if not self.difficulty_config:
             return {'feynman_rounds': 5, 'student_persona': 'curious'}
         try:
-            return json.loads(self.difficulty_config)
+            config = json.loads(self.difficulty_config)
+            if not isinstance(config, dict):
+                return {}
+            if not isinstance(config.get("guided_questions", []), list):
+                config.pop("guided_questions", None)
+            return config
         except (json.JSONDecodeError, TypeError):
             return {'feynman_rounds': 5, 'student_persona': 'curious'}
 

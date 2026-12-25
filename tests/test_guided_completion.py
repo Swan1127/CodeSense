@@ -35,7 +35,7 @@ def guided(monkeypatch):
             difficulty_config=json.dumps({"guided_questions": ["循环什么时候停止？"]}),
             quiz_steps=json.dumps([{
                 "step_id": 1, "type": "fill", "question": "循环的上界条件",
-                "correct_answer": "i<=3",
+                "correct_answer": "i<=3", "context_before": "for(int i=1;", "context_after": ";++i) sum+=i;",
             }]),
         )
         db.session.add_all([student, assignment, preset])
@@ -139,7 +139,17 @@ def test_guided_browser_recovery(guided, drop_response):
             for box in page.locator(".qa-answer-textarea").all():
                 box.fill(EXPLANATION)
             page.locator("#stage1-submit").click()
-            page.locator("#stage-2.active .quiz-fill-input").fill("i<=3")
+            answer = page.locator("#stage-2.active .quiz-fill-input")
+            answer.fill("i<=3")
+            assert "for(int i=1;i<=3;++i) sum+=i;" in page.locator("#code-preview").text_content()
+            page.reload()
+            assert answer.input_value() == "i<=3"
+            def verify(route):
+                # Keep the response in flight while checking the visible form.
+                assert answer.is_disabled()
+                assert page.locator("#stage-2 .arena-btn-outline").is_disabled()
+                route.continue_()
+            page.route("**/thinking/api/stage2/verify", verify, times=1)
             page.locator("#stage-2 .arena-btn-success").click()
             page.locator("#stage-3.active #forum-target-student").click()
             page.locator("#forum-input").fill("请小明先问我。")

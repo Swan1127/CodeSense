@@ -25,6 +25,7 @@ from utils.access import (
     can_access_thinking_session,
     can_manage_assignment,
 )
+from utils.guided_cpp import changed_literal_spacing, same_code
 from utils.thinking_ai import (
     generate_preset, evaluate_description, generate_stage1_hint,
     generate_stage1_hint_stream, generate_stage2_hint, generate_stage2_hint_stream,
@@ -33,7 +34,7 @@ from utils.thinking_ai import (
 from utils.sse import sse_event, sse_response, sse_blocking_events, wants_sse
 from utils.upload_safety import UploadValidationError, validate_upload
 from utils.agents.contracts import AgentRole, Stage3MessageKind, Stage3Target
-from utils.agents.coverage import load_coverage_config
+from utils.agents.coverage import load_coverage_config, revision_target
 from utils.agents.feynman import build_feynman_runtime
 from utils.agents.goal import build_stage3_user_goal
 from utils.agents.memory import MemoryStore, SqlAlchemyEventStore
@@ -47,6 +48,9 @@ from services.demo_experience import (
 )
 from services.demo_database import current_demo_run_id, is_active_demo_run
 from services.llm_client import chat_time_budget
+from services.thinking_preset import (
+    apply_generated_preset as _apply_generated_preset, generation_failed, student_status, available_quiz,
+)
 from services.learning_capture import (
     LearningCaptureConflict, captured_ai_sse_response, finish_ai_turn, get_annotation_revision,
     end_guided_intervals, get_attempt, legacy_in_progress_session, lock_thinking_session, start_ai_turn,
@@ -198,19 +202,6 @@ def _stage3_validation_response(error_response, start_message):
     if wants_sse():
         return _stage3_stream_response(lambda: _unwrap_stage3_error(error_response), start_message)
     return error_response
-
-
-def _apply_generated_preset(preset, result):
-    """Persist the structured preset returned by the model."""
-    preset.reference_code = result.get('reference_code', '')
-    preset.key_steps = json.dumps(result.get('key_steps', []), ensure_ascii=False)
-    preset.code_blocks = json.dumps(result.get('code_blocks', []), ensure_ascii=False)
-    preset.noise_blocks = json.dumps(result.get('noise_blocks', []), ensure_ascii=False)
-    preset.quiz_steps = json.dumps(result.get('quiz_steps', []), ensure_ascii=False)
-    preset.difficulty_config = json.dumps(result.get('difficulty_config', {}), ensure_ascii=False)
-    preset.algorithm_summary = result.get('algorithm_summary', '')
-    preset.status = 'ready'
-    preset.error_message = None
 
 
 def _stage3_forum_history(session_id: int):
@@ -412,7 +403,13 @@ def _stage1_session_is_active(thinking_session) -> bool:
     )
 
 
+def _quiz_version(preset):
+    return preset.updated_at.isoformat() if preset and preset.updated_at else None
+
+
 def _stage2_runtime_error_response(error_code: str):
+    if error_code == 'QUIZ_CHANGED':
+        return jsonify({'error': '题目已更新，请刷新后重新核对答案', 'error_code': error_code}), 409
     if error_code == 'INVALID_PAYLOAD':
         return jsonify({'error': '请求数据格式不正确', 'error_code': error_code}), 400
     if error_code == 'SESSION_NOT_FOUND':
@@ -816,10 +813,12 @@ def _stage3_user_goal(session_id: int, preset=None):
         coverage_config = load_coverage_config(difficulty, key_concepts)
         min_coverage = coverage_config.min_coverage
     except ValueError:
-        min_coverage = 0.8
+        coverage_config = load_coverage_config({}, key_concepts)
+        min_coverage = coverage_config.min_coverage
 
     snapshot = MemoryStore(SqlAlchemyEventStore()).load(session_id)
     coverage_summary, pending_probe = _stage3_safe_coverage_summary(session_id)
+    coverage_summary["revision_target"] = revision_target(snapshot.state, key_concepts, coverage_config)
     if isinstance(pending_probe, dict):
         concept = str(pending_probe.get('concept') or '').strip()
         dimension = str(pending_probe.get('dimension') or '').strip()
@@ -1095,7 +1094,6 @@ def arena(assignment_id):
     # 公开演示预设允许在隔离临时库中恢复；正式账号的页面 GET 只能读状态，
     # 不能重置预设、创建记录或投递 AI 任务。
     preset = _check_and_trigger_stale_preset(preset, assignment_id)
-    preset_status = preset.status if preset else 'not_found'
 
     attempt = LearningAttempt.query.filter_by(
         student_id=current_user.student_id, assignment_id=assignment_id,
@@ -1107,7 +1105,7 @@ def arena(assignment_id):
 
     return render_template('thinking/arena.html',
                            assignment=assignment,
-                           preset_status=preset_status,
+                           preset_status=student_status(preset, existing_session),
                            existing_session=existing_session,
                            is_demo_experience=(
                                current_user.student_id == DEMO_STUDENT_ID
@@ -1142,8 +1140,16 @@ def start_session():
         # 检查预设是否就绪
         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
         preset = _check_and_trigger_stale_preset(preset, assignment_id)
-        if not preset or preset.status != 'ready':
-            return jsonify({'error': '学习数据尚未准备好，请稍后再试', 'preset_status': preset.status if preset else 'not_found'}), 503
+        status = student_status(preset)
+        if status != 'ready':
+            # A broken legacy quiz must not invalidate an already completed stage.
+            last = LearningAttempt.query.filter_by(
+                student_id=current_user.student_id, assignment_id=assignment_id,
+            ).order_by(LearningAttempt.attempt_no.desc()).first()
+            prior = (ThinkingSession.query.filter_by(attempt_id=last.id).first() if last else
+                     legacy_in_progress_session(current_user.student_id, assignment_id))
+            if student_status(preset, prior) != 'ready':
+                return jsonify({'error': '学习数据尚未准备完整，请联系教师重新生成', 'preset_status': status}), 503
 
         attempt = get_attempt(
             current_user.student_id, assignment_id,
@@ -1554,27 +1560,26 @@ def stage2_verify():
             return _stage2_runtime_error_response('STAGE2_NOT_ACTIVE')
 
         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=ts.assignment_id).first()
-        quiz_steps = preset.get_quiz_steps() if preset else []
+        quiz_steps = available_quiz(preset)
         assignment = Assignment.query.get(ts.assignment_id)
         if assignment and not can_access_assignment(assignment, current_user):
             return _stage2_runtime_error_response('ASSIGNMENT_NOT_ACCESSIBLE')
         if not assignment or not quiz_steps:
             return _stage2_runtime_error_response('STAGE2_UNAVAILABLE')
-        valid_step_ids = {str(step.get('step_id', '')) for step in quiz_steps if isinstance(step, dict)}
-        if any(str(key) not in valid_step_ids for key in quiz_answers):
+        version = _quiz_version(preset)
+        if data.get('quiz_version', version) != version:
+            return _stage2_runtime_error_response('QUIZ_CHANGED')
+        if set(quiz_answers) != {str(step['step_id']) for step in quiz_steps}:
             return _stage2_runtime_error_response('INVALID_PAYLOAD')
+        for step in quiz_steps:
+            value = quiz_answers[str(step['step_id'])]
+            if not value.strip() or (step['type'] == 'choice' and value not in step['options']):
+                return _stage2_runtime_error_response('INVALID_PAYLOAD')
 
         @chat_time_budget(GUIDED_AI_BUDGET_SECONDS)
         def verify_submission():
             passed = True
             wrong_steps = []
-
-            def normalize(code):
-                if not code:
-                    return ''
-                value = ' '.join(str(code).split()).strip()
-                regex = r'\s*([+*/%=<>!&|^~?:,;\(\)\[\]\{\}-])\s*'
-                return re.sub(regex, r'\1', value)
 
             from utils.thinking_ai import check_quiz_equivalence
             wrong_step_explanations = {}
@@ -1585,12 +1590,24 @@ def stage2_verify():
                 correct_raw = step.get('correct_answer', '')
                 student_raw = quiz_answers.get(step_id, '')
 
-                if normalize(student_raw) == normalize(correct_raw):
+                if step['type'] == 'choice':
+                    if student_raw != correct_raw:
+                        passed = False
+                        wrong_steps.append(step_id)
+                        wrong_step_explanations[step_id] = step.get('explanation') or '请比较各选项的条件和执行结果。'
                     continue
-
+                if same_code(student_raw, correct_raw):
+                    continue
+                if changed_literal_spacing(student_raw, correct_raw):
+                    passed = False
+                    wrong_steps.append(step_id)
+                    wrong_step_explanations[step_id] = '请核对引号内的空格，输出格式需要与题目一致。'
+                    continue
+                before = step.get('context_before') or ''
+                after = step.get('context_after') or ''
                 equiv_check = check_quiz_equivalence(
-                    student_answer=student_raw,
-                    correct_answer=correct_raw,
+                    student_answer=before + student_raw + after,
+                    correct_answer=before + correct_raw + after,
                     question=step.get('question', ''),
                     reference_code=preset.reference_code or '',
                     report_unavailable=True,
@@ -1608,6 +1625,10 @@ def stage2_verify():
 
             if not _stage2_session_is_active(lock_thinking_session(session_id)):
                 return {'success': False, 'error': '学习进度已更新，请同步状态'}
+            db.session.refresh(preset, with_for_update=True)
+            if version != _quiz_version(preset) or quiz_steps != available_quiz(preset):
+                db.session.rollback()
+                return {'success': False, 'feedback': '题目已更新，请刷新后重新核对答案'}
             ts.stage2_block_order = json.dumps(quiz_answers, ensure_ascii=False)
             revision = get_annotation_revision(ts.assignment_id)
             if unavailable:
@@ -1658,7 +1679,7 @@ def stage2_verify():
         if wants_sse():
             return sse_response(sse_blocking_events(
                 verify_submission,
-                start_message='正在检查积木顺序和答案...'
+                start_message='正在核对各步骤的答案...'
             ))
         return jsonify(verify_submission())
 
@@ -1678,12 +1699,11 @@ def stage2_hint():
         if not isinstance(data, dict):
             return _stage2_runtime_error_response('INVALID_PAYLOAD')
         session_id = data.get('session_id')
-        current_block_ids = data.get('current_blocks', [])
-        if not isinstance(current_block_ids, list) or len(current_block_ids) > 100:
+        answers = data.get('quiz_answers', {})
+        if not isinstance(answers, dict) or len(answers) > 100 or any(
+            not isinstance(v, str) or len(v) > 2000 for v in answers.values()
+        ):
             return _stage2_runtime_error_response('INVALID_PAYLOAD')
-        if any(not isinstance(block_id, (str, int)) or len(str(block_id)) > 200 for block_id in current_block_ids):
-            return _stage2_runtime_error_response('INVALID_PAYLOAD')
-        current_block_ids = [str(block_id) for block_id in current_block_ids]
 
         ts = ThinkingSession.query.get(session_id)
         if not ts or ts.student_id != current_user.student_id:
@@ -1695,22 +1715,32 @@ def stage2_hint():
         assignment = Assignment.query.get(ts.assignment_id)
         if assignment and not can_access_assignment(assignment, current_user):
             return _stage2_runtime_error_response('ASSIGNMENT_NOT_ACCESSIBLE')
-        if not assignment or not preset or not preset.get_quiz_steps():
+        steps = available_quiz(preset)
+        if not assignment or not steps:
             return _stage2_runtime_error_response('STAGE2_UNAVAILABLE')
 
+        if data.get('quiz_version', _quiz_version(preset)) != _quiz_version(preset):
+            return _stage2_runtime_error_response('QUIZ_CHANGED')
+        # Use server questions and the student's current draft, never the answer key.
+        questions = [{
+            'id': str(step['step_id']), 'question': step['question'],
+            'before': step.get('context_before', ''), 'after': step.get('context_after', ''),
+        } for step in steps]
+        answers = {q['id']: answers[q['id']].strip() for q in questions if answers.get(q['id'], '').strip()}
+        answered_ids = list(answers)
         if wants_sse():
             def stream_hint():
                 yield sse_event({
                     'type': 'start',
-                    'message': '正在根据当前积木状态生成提示...'
+                    'message': '正在根据当前答题情况生成提示...'
                 })
                 chunks = []
                 streamed_chars = 0
                 try:
                     for chunk in generate_stage2_hint_stream(
                         ts.stage1_description or '',
-                        current_block_ids,
-                        preset.get_code_blocks() if preset else [],
+                        answers,
+                        questions,
                         assignment.title,
                         ts.stage2_hint_count,
                     ):
@@ -1729,9 +1759,13 @@ def stage2_hint():
                     hint = (sanitize_response(''.join(chunks)) or (
                         '回想你在第一阶段描述的思路，下一步该做什么？'
                     ))[:20000]
+                    if not _stage2_session_is_active(lock_thinking_session(session_id)):
+                        db.session.rollback()
+                        yield sse_event({'type': 'error', 'message': '学习阶段已更新，请同步进度'})
+                        return
                     ts.stage2_hint_count += 1
                     hint_event = _log_event(
-                        session_id, 2, 'hint_request', 'student', json.dumps(current_block_ids),
+                        session_id, 2, 'hint_request', 'student', json.dumps(answered_ids),
                         metadata={'hint': hint, 'hint_count': ts.stage2_hint_count,
                                   'hint_level': ts.stage2_hint_count},
                     )
@@ -1757,14 +1791,17 @@ def stage2_hint():
 
         hint = generate_stage2_hint(
             ts.stage1_description or '',
-            current_block_ids,
-            preset.get_code_blocks() if preset else [],
+            answers,
+            questions,
             assignment.title,
             ts.stage2_hint_count
         )
 
+        if not _stage2_session_is_active(lock_thinking_session(session_id)):
+            db.session.rollback()
+            return _stage2_runtime_error_response('STAGE2_NOT_ACTIVE')
         ts.stage2_hint_count += 1
-        hint_event = _log_event(session_id, 2, 'hint_request', 'student', json.dumps(current_block_ids),
+        hint_event = _log_event(session_id, 2, 'hint_request', 'student', json.dumps(answered_ids),
                                 metadata={'hint': hint, 'hint_count': ts.stage2_hint_count,
                                           'hint_level': ts.stage2_hint_count})
 
@@ -2430,7 +2467,9 @@ def api_generate_preset():
             preset = AssignmentThinkingPreset(assignment_id=assignment_id)
             db.session.add(preset)
 
-        preset.status = 'generating'
+        if student_status(preset) != 'ready':
+            preset.status = 'generating'
+            preset.updated_at = dt.utcnow()
         db.session.commit()
 
         if wants_sse():
@@ -2458,15 +2497,14 @@ def api_generate_preset():
                         active_preset = ensure_demo_guided_preset(demo_assignment)
                         preset_status_error = None
                     else:
-                        active_preset.status = 'failed'
+                        generation_failed(active_preset)
                         current_app.logger.exception('预设生成失败 assignment_id=%s', assignment_id)
-                        active_preset.error_message = '生成失败，请稍后重试'
                         preset_status_error = active_preset.error_message
                 db.session.commit()
                 yield sse_event({
                     'type': 'done',
                     'done': True,
-                    'success': active_preset.status == 'ready',
+                    'success': active_preset.status == 'ready' and not preset_status_error,
                     'status': active_preset.status,
                     'error': preset_status_error,
                 })
@@ -2489,9 +2527,8 @@ def api_generate_preset():
                 preset = ensure_demo_guided_preset(demo_assignment)
                 preset_status_error = None
             else:
-                preset.status = 'failed'
+                generation_failed(preset)
                 current_app.logger.exception('预设生成失败 assignment_id=%s', assignment_id)
-                preset.error_message = '生成失败，请稍后重试'
                 preset_status_error = preset.error_message
         else:
             preset_status_error = preset.error_message
@@ -2499,7 +2536,7 @@ def api_generate_preset():
         db.session.commit()
 
         return jsonify({
-            'success': preset.status == 'ready',
+            'success': preset.status == 'ready' and not preset_status_error,
             'status': preset.status,
             'error': preset_status_error
         })
@@ -2526,11 +2563,12 @@ def preset_status(assignment_id):
         if not preset:
             return jsonify({'status': 'not_found'})
             
+        status = student_status(preset)
         return jsonify({
-            'status': preset.status,
+            'status': status,
             'error': (
                 '生成失败，请联系教师重试'
-                if preset.status == 'failed'
+                if status == 'failed'
                 else None
             )
         })
@@ -2567,13 +2605,26 @@ def retry_preset(assignment_id):
             preset = AssignmentThinkingPreset(assignment_id=assignment_id)
             db.session.add(preset)
             
-        preset.status = 'generating'
+        if student_status(preset) != 'ready':
+            preset.status = 'generating'
         preset.updated_at = dt.utcnow()
         preset.error_message = None
         db.session.commit()
         
-        from utils.async_tasks import add_generate_preset_task
-        add_generate_preset_task(assignment_id)
+        from utils.async_tasks import add_generate_preset_task, task_manager
+        queued = task_manager.is_running and add_generate_preset_task(assignment_id, force=True)
+        if not queued:
+            generation_failed(preset)
+            db.session.commit()
+        if request.form.get("from_teacher_list"):
+            from flask import flash, redirect, url_for
+            if queued:
+                flash("已提交学习数据生成任务，稍后刷新查看结果。", "info")
+            else:
+                flash("后台服务未启动或队列已满，请稍后重试。", "warning")
+            return redirect(url_for("assignments.teacher_assignments"))
+        if not queued:
+            return jsonify({"error": "后台服务未启动或队列已满，请稍后重试"}), 503
         
         return jsonify({'success': True})
     except Exception:
@@ -2757,103 +2808,6 @@ def _serialize_preset(preset: AssignmentThinkingPreset) -> dict:
     if not preset:
         return {}
 
-    import random
-    code_blocks = preset.get_code_blocks()
-    noise_blocks = preset.get_noise_blocks()
-
-    # 合并并打乱代码块（不暴露哪些是噪声块），同时向后兼容旧前端代码，并注入 part_name 等字段
-    all_blocks = []
-    for block in code_blocks:
-        all_blocks.append({
-            'id': str(block.get('id', '')),
-            'code': block.get('code', ''),
-            'label': block.get('label', ''),
-            'indent': block.get('indent', 0),
-            'phase': block.get('phase', 1),
-            'part_name': block.get('part_name', '核心程序'),
-            'part_header': (block.get('part_header') or 'int main() {\n').replace('{{', '{').replace('}}', '}'),
-            'part_footer': (block.get('part_footer') or '    return 0;\n}\n').replace('{{', '{').replace('}}', '}')
-        })
-    for block in noise_blocks:
-        all_blocks.append({
-            'id': str(block.get('id', '')),
-            'code': block.get('code', ''),
-            'label': block.get('label', ''),
-            'indent': block.get('indent', 0),
-            'phase': block.get('phase', 1),
-            'part_name': block.get('part_name', '核心程序'),
-            'part_header': (block.get('part_header') or 'int main() {\n').replace('{{', '{').replace('}}', '}'),
-            'part_footer': (block.get('part_footer') or '    return 0;\n}\n').replace('{{', '{').replace('}}', '}')
-        })
-
-    random.shuffle(all_blocks)
-
-    # 按照 Part 逻辑分组与单独打乱噪声块/打乱顺序
-    parts_list = []
-    parts_map = {}
-    
-    # 1. 搜集正确积木块并确定 Part 顺序
-    for block in code_blocks:
-        p_name = block.get('part_name') or '核心程序'
-        p_header = (block.get('part_header') or 'int main() {\n').replace('{{', '{').replace('}}', '}')
-        p_footer = (block.get('part_footer') or '    return 0;\n}\n').replace('{{', '{').replace('}}', '}')
-        
-        if p_name not in parts_map:
-            p_data = {
-                'part_name': p_name,
-                'part_header': p_header,
-                'part_footer': p_footer,
-                'blocks': []
-            }
-            parts_map[p_name] = p_data
-            parts_list.append(p_data)
-            
-        parts_map[p_name]['blocks'].append({
-            'id': str(block.get('id', '')),
-            'code': block.get('code', ''),
-            'label': block.get('label', ''),
-            'indent': block.get('indent', 0),
-            'phase': block.get('phase', 1),
-            'part_name': p_name,
-            'part_header': p_header,
-            'part_footer': p_footer
-        })
-
-    # 2. 将噪声干扰块归入对应 Part
-    for block in noise_blocks:
-        p_name = block.get('part_name') or '核心程序'
-        p_header = (block.get('part_header') or 'int main() {\n').replace('{{', '{').replace('}}', '}')
-        p_footer = (block.get('part_footer') or '    return 0;\n}\n').replace('{{', '{').replace('}}', '}')
-        
-        if p_name not in parts_map:
-            # 如果噪声块的 part_name 在正确块中未定义，归入首个 Part
-            if parts_list:
-                p_name = parts_list[0]['part_name']
-            else:
-                p_data = {
-                    'part_name': p_name,
-                    'part_header': p_header,
-                    'part_footer': p_footer,
-                    'blocks': []
-                }
-                parts_map[p_name] = p_data
-                parts_list.append(p_data)
-                
-        parts_map[p_name]['blocks'].append({
-            'id': str(block.get('id', '')),
-            'code': block.get('code', ''),
-            'label': block.get('label', ''),
-            'indent': block.get('indent', 0),
-            'phase': block.get('phase', 1),
-            'part_name': p_name,
-            'part_header': p_header,
-            'part_footer': p_footer
-        })
-
-    # 3. 独立对每个 Part 内部进行打乱，保证噪声和顺序在局部是随机的
-    for part in parts_list:
-        random.shuffle(part['blocks'])
-
     # 只读取已有的算法简述。学生加载页面不能借此创建线程、写数据库或
     # 触发隐藏的 AI 请求；教师的明确生成入口负责维护旧预设。
     algorithm_summary = preset.get_algorithm_summary()
@@ -2861,7 +2815,7 @@ def _serialize_preset(preset: AssignmentThinkingPreset) -> dict:
     difficulty = preset.get_difficulty_config() or {}
     guided_questions = [
         str(question)[:500]
-        for question in difficulty.get('guided_questions', [])
+        for question in (difficulty.get('guided_questions') or [])
         if isinstance(question, str) and question.strip()
     ][:10]
 
@@ -2875,15 +2829,9 @@ def _serialize_preset(preset: AssignmentThinkingPreset) -> dict:
     # 正确答案、答案解释和完整正确代码行只留在服务端用于判题。
     # 之前直接返回 get_quiz_steps()，学生可在 DevTools 中读取答案并秒过。
     quiz_steps = []
-    for raw_step in preset.get_quiz_steps():
-        if not isinstance(raw_step, dict):
-            continue
-        step_type = str(raw_step.get('type') or '').strip()
-        if step_type not in {'choice', 'fill', 'fill_blank'}:
-            continue
-        step_id = raw_step.get('step_id')
-        if step_id is None:
-            continue
+    for raw_step in available_quiz(preset):
+        step_type = raw_step['type']
+        step_id = raw_step['step_id']
         public_step = {
             'step_id': str(step_id),
             'type': step_type,
@@ -2892,6 +2840,7 @@ def _serialize_preset(preset: AssignmentThinkingPreset) -> dict:
             'indent': max(0, min(3, _safe_int(raw_step.get('indent'), 0))),
         }
         if step_type == 'choice':
+            public_step['preview_as_note'] = raw_step.get('preview_as_note') is True
             public_step['options'] = [
                 str(option)[:500]
                 for option in (raw_step.get('options') or [])
@@ -2906,9 +2855,8 @@ def _serialize_preset(preset: AssignmentThinkingPreset) -> dict:
 
     return {
         'key_steps': preset.get_key_steps(),
-        'blocks': all_blocks,
-        'parts': parts_list,
         'quiz_steps': quiz_steps,
+        'quiz_version': _quiz_version(preset),
         'difficulty': public_difficulty,
         'algorithm_summary': algorithm_summary,
         'guided_questions': guided_questions,

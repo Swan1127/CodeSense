@@ -16,6 +16,8 @@ import uuid
 from datetime import datetime
 import logging
 
+from services.thinking_preset import apply_generated_preset, generation_failed, student_status
+
 # 配置日志
 logger = logging.getLogger(__name__)
 
@@ -323,7 +325,6 @@ class AsyncTaskManager:
         """处理生成引导式学习预设任务"""
         from models import db, Assignment, AssignmentThinkingPreset
         from utils.thinking_ai import generate_preset
-        import json
         
         data = task['data']
         assignment_id = data['assignment_id']
@@ -344,7 +345,7 @@ class AsyncTaskManager:
                     return
                     
                 preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
-                if preset and preset.status == 'ready':
+                if student_status(preset) == 'ready' and not data.get('force'):
                     if self.logger:
                         self.logger.info(f"作业 {assignment_id} 的预设已就绪，跳过后台生成")
                     return
@@ -352,7 +353,8 @@ class AsyncTaskManager:
                     preset = AssignmentThinkingPreset(assignment_id=assignment_id)
                     db.session.add(preset)
                     
-                preset.status = 'generating'
+                if student_status(preset) != 'ready':
+                    preset.status = 'generating'
                 db.session.commit()
                 
                 result = generate_preset(
@@ -360,16 +362,7 @@ class AsyncTaskManager:
                     assignment.description or ''
                 )
                 
-                preset.reference_code = result.get('reference_code', '')
-                preset.key_steps = json.dumps(result.get('key_steps', []), ensure_ascii=False)
-                preset.code_blocks = json.dumps(result.get('code_blocks', []), ensure_ascii=False)
-                preset.noise_blocks = json.dumps(result.get('noise_blocks', []), ensure_ascii=False)
-                preset.quiz_steps = json.dumps(result.get('quiz_steps', []), ensure_ascii=False)
-                preset.difficulty_config = json.dumps(result.get('difficulty_config', {}), ensure_ascii=False)
-                preset.algorithm_summary = result.get('algorithm_summary', '')
-                preset.status = 'ready'
-                preset.error_message = None
-                
+                apply_generated_preset(preset, result)
                 db.session.commit()
                 
                 if self.logger:
@@ -378,10 +371,10 @@ class AsyncTaskManager:
             except Exception as e:
                 if self.logger:
                     self.logger.error(f"处理作业 {assignment_id} 的预设生成失败: {e}")
+                db.session.rollback()
                 preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
                 if preset:
-                    preset.status = 'failed'
-                    preset.error_message = str(e)
+                    generation_failed(preset)
                     db.session.commit()
                 raise
 
@@ -422,8 +415,7 @@ class AsyncTaskManager:
                         from models import db, AssignmentThinkingPreset
                         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
                         if preset:
-                            preset.status = 'failed'
-                            preset.error_message = "多次尝试生成失败"
+                            generation_failed(preset)
                             db.session.commit()
                 else:
                     if self.logger:
@@ -497,7 +489,7 @@ def init_async_tasks(app):
 
                     # 统一提交状态更新；AI 客户端本身有并发上限、重试和熔断，
                     # 不再让扫描线程为每个作业阻塞 15 秒。
-                    if triggered_count:
+                    if missing_presets:
                         db.session.commit()
                         
                     if triggered_count > 0:
@@ -521,10 +513,11 @@ def add_batch_trend_update(student_ids):
     """添加批量趋势更新任务"""
     return task_manager.add_task('batch_update_trends', student_ids=student_ids)
 
-def add_generate_preset_task(assignment_id):
+def add_generate_preset_task(assignment_id, *, force=False):
     """添加生成引导式学习预设任务"""
     return task_manager.add_task(
         'generate_thinking_preset',
         assignment_id=assignment_id,
+        force=force,
         _dedupe_key=f'preset:{assignment_id}',
     )

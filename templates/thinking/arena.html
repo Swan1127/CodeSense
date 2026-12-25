@@ -96,7 +96,7 @@
         {% elif preset_status == 'failed' %}
         <i class="bi bi-exclamation-triangle" style="animation: none; color: var(--arena-danger);"></i>
         <h3>学习数据生成失败</h3>
-        <p>可能由于大模型连接超时，请联系作业负责教师重新生成。</p>
+        <p>学习数据不完整或生成失败，请联系负责教师在作业管理中重新生成。</p>
         {% if is_demo_experience %}
         <button class="arena-btn arena-btn-primary" style="margin-top: 16px;" onclick="retryGeneratePreset()">
             <i class="bi bi-arrow-clockwise"></i> 重新尝试生成
@@ -195,7 +195,7 @@
                 <div class="panel-header">
                     <h3><i class="bi bi-puzzle"></i> 阶段二：程序构建</h3>
                     <div class="stage2-header-meta">
-                        <span>逐步回答问题，构建完整程序</span>
+                        <span>逐步回答问题，构建程序</span>
                         <span class="stage2-answer-progress" id="stage2-answer-progress">0/0 已回答</span>
                     </div>
                 </div>
@@ -287,7 +287,7 @@
         <!-- ===== Middle Panel: Stage 2 Code Preview ===== -->
         <div id="stage2-preview-panel" class="arena-panel stage-section">
             <div class="panel-header">
-                <h3><i class="bi bi-eye"></i> 代码预览</h3>
+                <h3><i class="bi bi-eye"></i> 代码片段预览</h3>
                 <button type="button" class="panel-collapse-toggle stage2-preview-toggle" id="toggle-stage2-preview"
                         aria-expanded="true" aria-controls="stage2-preview-content" title="收起代码预览" hidden>
                     <i class="bi bi-chevron-right" aria-hidden="true"></i>

@@ -443,7 +443,7 @@ def test_start_session_returns_stable_empty_forum_restore_for_new_session(tmp_pa
             reference_code="int main() { return 0; }",
             key_steps=json.dumps(["输入", "循环边界", "输出"], ensure_ascii=False),
             difficulty_config=json.dumps({}, ensure_ascii=False),
-            quiz_steps='[{"step": "循环边界"}]',
+            quiz_steps='[{"step_id":1,"type":"fill","question":"返回值","correct_answer":"0"}]',
             status="ready",
         )
         db.session.add_all([student, assignment, preset])

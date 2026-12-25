@@ -11,7 +11,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional
 
-from .coverage import CoverageConfig, apply_coverage_assessment
+from utils.guided_cpp import comparison_key, without_comments
+from .coverage import CoverageConfig, apply_coverage_assessment, revision_target
 from .contracts import AgentRole, ToolCall, ToolResult
 from .memory import MemorySnapshot
 
@@ -375,6 +376,11 @@ def _assess_teaching_progress(context: ToolContext, arguments: Dict[str, Any]) -
     if assessment is None:
         return _error("INVALID_TEACHING_ASSESSMENT")
     evidence = _latest_user_explanation(context) or arguments["evidence"]
+    correction = revision_target(context.memory.state, context.key_concepts, context.coverage_config)
+    if correction and correction["concept"] == target["concept"] and assessment != "covered":
+        # Keep the exhausted probe history intact and offer a worked-example prompt.
+        return ToolResult(ok=True, model_content={"needs_revision": correction["concept"]},
+                          state_patch={"pending_probe": None, "student_probe_intent": None})
     try:
         decision = apply_coverage_assessment(
             context.memory.state,
@@ -649,7 +655,7 @@ def _generated_code_is_safe(context: ToolContext, buggy_code: str, bugs: List[An
     reference_code = context.reference_code.strip()
     if not buggy_code.strip() or not bugs or not all(_structured_bug(bug) for bug in bugs):
         return False
-    if reference_code and _semantic_code_key(buggy_code) == _semantic_code_key(reference_code):
+    if reference_code and comparison_key(buggy_code) == comparison_key(reference_code):
         return False
     return not any(
         sensitive in buggy_code
@@ -727,11 +733,6 @@ def _structured_bug(value: Any) -> bool:
     )
 
 
-def _semantic_code_key(value: str) -> str:
-    without_comments = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", value)
-    return re.sub(r"\s+", "", without_comments).casefold()
-
-
 def _internal_artifact_strings(value: Any) -> List[str]:
     if isinstance(value, Mapping):
         return [item for nested in value.values() for item in _internal_artifact_strings(nested)]
@@ -785,50 +786,20 @@ def _default_fix_evaluator(context: ToolContext, fixed_code: str) -> Dict[str, A
     artifact = _latest_buggy_artifact(context)
     if artifact is None:
         raise ValueError("missing buggy attempt")
-    deterministic_confirmed = _deterministic_fix_confirms(
-        artifact["buggy_code"], fixed_code, artifact["bugs"], context.reference_code,
-    )
-    if deterministic_confirmed:
-        # The server reference and structured bug fixes are authoritative for
-        # the final gate; a model must not be able to reject an exact answer.
-        correct, feedback = True, "修复已通过确定性检查。"
-    else:
-        correct, feedback = evaluate_feynman_code_fix(
-            artifact["buggy_code"], fixed_code, artifact["bugs"], context.reference_code,
-        )
-    if correct and not deterministic_confirmed:
-        correct = False
-        feedback = "修复尚未通过确定性检查。"
-    return {"correct": correct, "feedback": feedback}
+    original = artifact["buggy_code"]
+    submitted = without_comments(fixed_code).strip()
+    if not submitted or comparison_key(submitted) == comparison_key(original):
+        return {"correct": False}
+    if context.reference_code and comparison_key(submitted) == comparison_key(context.reference_code):
+        return {"correct": True}
 
-
-def _deterministic_fix_confirms(
-    buggy_code: str,
-    fixed_code: str,
-    bugs: List[Any],
-    reference_code: str,
-) -> bool:
-    fixed_key = _semantic_code_key(fixed_code)
-    if not fixed_key or fixed_key == _semantic_code_key(buggy_code):
-        return False
-    reference_key = _semantic_code_key(reference_code)
-    if reference_key and fixed_key == reference_key:
-        return True
-    compact_fixed = re.sub(r"\s+", "", fixed_code).casefold()
-    for bug in bugs:
-        if not isinstance(bug, Mapping):
-            return False
-        corrections = [
-            str(bug.get(name) or "").strip()
-            for name in ("correct_version", "fix")
-        ]
-        corrections = [item for item in corrections if item]
-        if not corrections or not any(
-            re.sub(r"\s+", "", item).casefold() in compact_fixed
-            for item in corrections
-        ):
-            return False
-    return True
+    # Isolated matching fragments cannot certify a whole program. The model
+    # validates alternative code and explanations with per-bug evidence.
+    evaluation = evaluate_feynman_code_fix(original, submitted, artifact["bugs"], context.reference_code)
+    if not isinstance(evaluation, Mapping):
+        # Legacy yes/no callbacks provide no grounded evidence.
+        return {"correct": False}
+    return {"correct": evaluation["correct"]}
 
 
 def _latest_buggy_artifact(context: ToolContext) -> Optional[Dict[str, Any]]:

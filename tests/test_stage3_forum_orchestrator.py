@@ -1190,6 +1190,12 @@ def test_after_probe_limit_only_a_valid_correction_can_open_review():
     assert state.coverage_score == 0.5 and not state.pending_probe and not state.ready_for_code
     assert state.concept_coverage[0]["attempts"] == 2
     assert not runtime.generate_buggy_attempt(request_id="too-early", enforce_ready=True).success
+    assert "具体例子" in runtime.public_user_goal()["next_action"]
+    retry = forum.handle_user_message(
+        "因为每次需要统计数值，所以我先声明一个变量存储它。", target_role="auto", request_id="again",
+    )
+    assert retry.primary.success and "老师" in retry.primary.response
+    assert runtime.memory.load(runtime.session.id).state.coverage_score == 0.5
     result = forum.handle_user_message(
         "因为循环的边界是 n，所以 i < n 时继续，避免访问数组越界。",
         target_role="student_agent", request_id="revision",

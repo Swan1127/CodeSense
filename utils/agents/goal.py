@@ -91,7 +91,10 @@ def build_stage3_user_goal(
         progress_percent = min(79, round(score * 80))
         current_milestone = "understanding"
         pending = summary.get("pending_probe")
-        if isinstance(pending, Mapping) and str(pending.get("concept") or "").strip():
+        correction = summary.get("revision_target")
+        if isinstance(correction, Mapping) and correction.get("concept") in concepts:
+            next_action = f"请用具体例子补充说明“{correction['concept']}”，也可以先向老师求助。"
+        elif isinstance(pending, Mapping) and str(pending.get("concept") or "").strip():
             concept = str(pending.get("concept")).strip()
             dimension = _DIMENSION_LABELS.get(
                 str(pending.get("dimension") or "").strip(),
@@ -117,6 +120,8 @@ def build_stage3_user_goal(
             next_action = "先用自己的话说明一个关键知识点，系统会按检查点推进。"
         else:
             next_action = "等待学习数据准备好后开始关键点检查。"
+        if score >= threshold and pending:
+            next_action = "覆盖率已达标，还需完成剩余检查。" + next_action
         goal_status = "in_progress"
 
     understanding_done = ready_for_code or code_review_started or completed

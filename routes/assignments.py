@@ -1539,8 +1539,12 @@ def teacher_assignments():
                 assigned_to_my_classes.append(cls_name)
         assignment.assigned_to_my_classes = assigned_to_my_classes
 
+    from services.thinking_preset import student_status
+    preset_states = {row.assignment_id: student_status(row) for row in
+                     AssignmentThinkingPreset.query.filter(AssignmentThinkingPreset.assignment_id.in_(assignment_ids))}
     return render_template(
         'teacher_assignments.html',
+        preset_states=preset_states,
         assignments=teacher_assignments,
         current_time=datetime.utcnow(),
         managed_classes=managed_class_objects,

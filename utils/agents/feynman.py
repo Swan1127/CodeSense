@@ -698,6 +698,19 @@ class _ForumRoleContextLoop(_RoleContextLoop):
                         self._persist_tool_result(call, result, request_id, patch=patch, terminal=terminal_success)
                     if patch and not terminal_success:
                         self._persist_state_checkpoint(snapshot, request_id)
+                    if call.name == "assess_teaching_progress" and not snapshot.state.ready_for_code:
+                        target = revision_target(snapshot.state, context.key_concepts, context.coverage_config)
+                        if target:
+                            concept = target["concept"]
+                            help_text = (
+                                f"我还是没弄清“{concept}”。可以举一个最小输入，按顺序讲讲每一步的变化和结果吗？"
+                                if not result.model_content.get("needs_revision") else
+                                f"我想确认“{concept}”为什么成立。如果把关键条件改掉，哪一步会出错？也可以先请老师提示。"
+                            )
+                            self._advance_successful_chat(snapshot, user_message, help_text, input_kind)
+                            return self._finish_public_response(
+                                AgentDecision(message=help_text), snapshot, request_id, internal_signals,
+                            )
                     tool_results.append(self._tool_result_for_model(call, result))
                     if self._coverage_became_ready(call, patch, snapshot, input_kind):
                         self._advance_successful_chat(
@@ -1443,6 +1456,7 @@ class DualFeynmanRuntime:
             pending_probe = state.student_probe_intent
             probe_source = "student_probe_intent"
         return {
+            "revision_target": revision_target(state, self._key_concepts(), self._coverage_config()),
             "concept_coverage": raw_coverage,
             "coverage_score": float(state.coverage_score or 0.0),
             "unresolved_concepts": unresolved,
@@ -1455,6 +1469,10 @@ class DualFeynmanRuntime:
                 else None
             ),
         }
+
+    def needs_correction(self) -> bool:
+        state = self.memory.load(self.session.id).state
+        return revision_target(state, self._key_concepts(), self._coverage_config()) is not None
 
     def prepare_student_probe_intent(self, *, request_id: str) -> Optional[Dict[str, str]]:
         """Authorize a Student turn without storing a stale user message."""

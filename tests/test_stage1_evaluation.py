@@ -51,3 +51,10 @@ def test_unstructured_stage1_answers_keep_ai_fallback(monkeypatch):
 
     assert score == 63
     assert feedback == "方向基本正确"
+
+
+def test_unrelated_answer_is_not_promoted_to_passing():
+    score, _ = thinking_ai.evaluate_description(
+        "【回答】：我们只需要输入一个整数。", ["循环边界", "累加求和", "判断终止条件", "更新状态"], "求和"
+    )
+    assert score < 50

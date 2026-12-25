@@ -612,6 +612,17 @@
                         class="btn btn-sm btn-outline-primary">
                         <i class="bi bi-activity"></i> 学习会话
                     </a>
+                    {% set readiness = preset_states.get(assignment.id) %}
+                    {% if readiness == 'generating' %}
+                    <span class="small text-muted">学习数据生成中</span>
+                    {% elif readiness != 'ready' %}
+                    <form method="post" action="{{ url_for('thinking.retry_preset', assignment_id=assignment.id) }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button class="btn btn-outline-primary btn-sm" name="from_teacher_list" value="1">
+                            {{ '重新生成学习数据' if readiness == 'failed' else '生成学习数据' }}
+                        </button>
+                    </form>
+                    {% endif %}
                     <form action="{{ url_for('assignments.delete_assignment', assignment_id=assignment.id) }}"
                         method="POST" style="display:inline;"
                         onsubmit="return confirm('确定要删除这个作业吗？这将永久删除该作业及其所有学生的提交记录，不可恢复！');">
